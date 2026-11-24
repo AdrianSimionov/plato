@@ -229,6 +229,10 @@ impl Engine {
                                 .and_then(|value| parse_text_align(value))
                                 .unwrap_or(parent_style.text_align);
 
+                    if self.text_align == TextAlign::Justify && style.text_align == TextAlign::Left {
+                        style.text_align = TextAlign::Justify;
+                    }
+
         style.font_features = props.get("font-feature-settings")
                                    .map(|value| parse_font_features(value))
                                    .or_else(|| parent_style.font_features.clone());
