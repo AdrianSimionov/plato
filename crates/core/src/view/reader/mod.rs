@@ -3608,7 +3608,12 @@ impl View for Reader {
                 true
             },
             Event::Toggle(ViewId::TopBottomBars) => {
-                self.toggle_bars(None, hub, rq, context);
+                self.toggle_bars(Some(true), hub, rq, context);
+                true
+            },
+            Event::Select(EntryId::ToggleToolBar) => {
+                let enable = locate::<ToolBar>(self).is_none();
+                self.toggle_tool_bar(enable, rq, context);
                 true
             },
             Event::Toggle(ViewId::GoToPage) => {
