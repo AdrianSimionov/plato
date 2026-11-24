@@ -930,6 +930,9 @@ pub fn run() -> Result<(), Error> {
                     } else {
                         rq.add(RenderData::new(view.id(), context.fb.rect(), UpdateMode::Full));
                     }
+                    for child in view.children() {
+                        rq.add(RenderData::new(child.id(), *child.rect(), UpdateMode::Full));
+                    }
                 }
             },
             Event::Select(EntryId::SetRotationLock(rotation_lock)) => {
