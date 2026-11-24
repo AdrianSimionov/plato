@@ -891,6 +891,30 @@ pub fn run() -> Result<(), Error> {
                 context.fb.toggle_dithered();
                 rq.add(RenderData::new(view.id(), context.fb.rect(), UpdateMode::Full));
             },
+            Event::Select(EntryId::DisableTouchscreen) => {
+                let msg = match Command::new("/bin/sh")
+                    .arg("/mnt/onboard/.adds/koboard/touch-lock.sh")
+                    .arg("1")
+                    .arg("0")
+                    .spawn()
+                {
+                    Ok(_) => "Touchscreen disabled. Press power to restore.".to_string(),
+                    Err(e) => format!("Could not disable touchscreen: {}.", e),
+                };
+                let notif = Notification::new(msg, &tx, &mut rq, &mut context);
+                view.children_mut().push(Box::new(notif) as Box<dyn View>);
+            },
+            Event::Select(EntryId::ConnectBluetoothRemote) => {
+                let msg = match Command::new("/bin/sh")
+                    .arg("/mnt/onboard/.adds/plato/bt-remote.sh")
+                    .spawn()
+                {
+                    Ok(_) => "Connecting Bluetooth remote...".to_string(),
+                    Err(e) => format!("Could not start Bluetooth helper: {}.", e),
+                };
+                let notif = Notification::new(msg, &tx, &mut rq, &mut context);
+                view.children_mut().push(Box::new(notif) as Box<dyn View>);
+            },
             Event::Select(EntryId::Rotate(n)) if n != context.display.rotation && view.might_rotate() => {
                 wait_for_all(&mut updating, &mut context);
                 if let Ok(dims) = context.fb.set_rotation(n) {

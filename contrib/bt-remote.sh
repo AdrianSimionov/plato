@@ -1,0 +1,154 @@
+#!/bin/sh
+# Bring the MTK Bluetooth stack up after Nickel has exited and connect the
+# paired Kobo Remote. Plato's hotplug input scanner picks the remote up once
+# it appears as an evdev device.
+
+LOG=/mnt/onboard/.adds/plato/bt-remote.log
+MARKER=/tmp/plato-bt-used
+BTDEV=/dev/stpbt
+DBUS=com.kobo.mtk.bluedroid
+ADAPTER=/org/bluez/hci0
+
+log() {
+  echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"
+}
+
+dbus() {
+  dbus-send --system --print-reply "$@" >> "$LOG" 2>&1
+}
+
+powered() {
+  dbus-send --system --print-reply --dest="$DBUS" "$ADAPTER" \
+    org.freedesktop.DBus.Properties.Get \
+    string:org.bluez.Adapter1 string:Powered 2>/dev/null | grep -q 'boolean true'
+}
+
+connected() {
+  dbus-send --system --print-reply --dest="$DBUS" "$1" \
+    org.freedesktop.DBus.Properties.Get \
+    string:org.bluez.Device1 string:Connected 2>/dev/null | grep -q 'boolean true'
+}
+
+find_remote() {
+  dbus-send --system --print-reply --dest="$DBUS" / \
+    org.freedesktop.DBus.ObjectManager.GetManagedObjects 2>/dev/null |
+  awk '
+    /object path "\/org\/bluez\/hci0\/dev_/ {
+      p = $0
+      sub(/^.*object path "/, "", p)
+      sub(/".*$/, "", p)
+      path = p
+      want = 0
+    }
+    /string "Name"/ { want = 1; next }
+    want && /variant[[:space:]]+string/ {
+      if (tolower($0) ~ /kobo remote/) {
+        print path
+        exit
+      }
+      want = 0
+    }
+  '
+}
+
+log "starting"
+
+# The WMT radio stack is normally loaded by Nickel. If nothing has used the
+# radio since boot, load it exactly as Nickel does before contacting the
+# Bluetooth daemon; a cold D-Bus On() can panic the kernel.
+if [ ! -e "$BTDEV" ]; then
+  MODDIR=$(ls -d /drivers/*/mt66xx 2>/dev/null | head -n 1)
+  if [ -z "$MODDIR" ]; then
+    log "no WMT module directory; Bluetooth unavailable"
+    exit 1
+  fi
+  log "loading WMT stack from $MODDIR"
+  grep -q '^wmt_drv ' /proc/modules || insmod "$MODDIR/wmt_drv.ko" || {
+    log "could not load wmt_drv"
+    exit 1
+  }
+  /usr/bin/wmt_loader >/dev/null 2>&1
+  for m in wmt_chrdev_wifi wmt_cdev_bt wlan_drv_gen4m; do
+    grep -q "^$m " /proc/modules || insmod "$MODDIR/$m.ko"
+  done
+  pidof wmt_launcher >/dev/null 2>&1 ||
+    (cd /tmp && setsid /usr/bin/wmt_launcher -p /lib/firmware >/dev/null 2>&1 </dev/null &)
+  sleep 3
+  if [ ! -e "$BTDEV" ]; then
+    log "WMT stack did not come up"
+    exit 1
+  fi
+  log "powering on the WMT chip"
+  echo "0xDB9DB9" > /proc/driver/wmt_dbg
+  echo "7 9 0" > /proc/driver/wmt_dbg
+  sleep 1
+  echo "0xDB9DB9" > /proc/driver/wmt_dbg
+  echo "7 9 1" > /proc/driver/wmt_dbg
+  echo 1 > /dev/wmtWifi
+  WIFI_POWERED=1
+fi
+
+# From here on the daemon may be contacted. Remember that a Nickel restart
+# after Bluetooth use is not safe on MTK; plato.sh reboots instead.
+touch "$MARKER"
+
+dbus --dest="$DBUS" / com.kobo.bluetooth.BluedroidManager1.On
+dbus --dest="$DBUS" "$ADAPTER" org.freedesktop.DBus.Properties.Set \
+  string:org.bluez.Adapter1 string:Powered variant:boolean:true
+
+i=0
+while [ "$i" -lt 15 ]; do
+  powered && break
+  sleep 1
+  i=$((i + 1))
+done
+if ! powered; then
+  log "adapter did not power on"
+  exit 1
+fi
+log "adapter powered"
+
+DEVPATH=$(find_remote)
+if [ -z "$DEVPATH" ]; then
+  log "remote not listed; scanning"
+  dbus --dest="$DBUS" "$ADAPTER" org.bluez.Adapter1.StartDiscovery
+  sleep 8
+  dbus --dest="$DBUS" "$ADAPTER" org.bluez.Adapter1.StopDiscovery
+  DEVPATH=$(find_remote)
+fi
+if [ -z "$DEVPATH" ]; then
+  log "paired Kobo Remote not found"
+  exit 1
+fi
+log "remote at $DEVPATH"
+
+dbus --dest="$DBUS" "$DEVPATH" org.freedesktop.DBus.Properties.Set \
+  string:org.bluez.Device1 string:Trusted variant:boolean:true
+if ! connected "$DEVPATH"; then
+  dbus --dest="$DBUS" "$DEVPATH" org.bluez.Device1.Connect
+fi
+
+i=0
+while [ "$i" -lt 10 ]; do
+  connected "$DEVPATH" && break
+  sleep 1
+  i=$((i + 1))
+done
+if connected "$DEVPATH"; then
+  log "remote connected"
+  echo connected > /tmp/plato-bt-status
+else
+  log "remote did not connect"
+  echo failed > /tmp/plato-bt-status
+fi
+
+# If this script powered the Wi-Fi function just to bring the combo chip up,
+# release it again. Bluetooth keeps its own reference. Never touch it if
+# something else is using Wi-Fi.
+if [ "$WIFI_POWERED" = 1 ] && ! pidof wpa_supplicant >/dev/null 2>&1; then
+  sleep 1
+  echo 0 > /dev/wmtWifi
+  log "released Wi-Fi function"
+fi
+
+log "done"

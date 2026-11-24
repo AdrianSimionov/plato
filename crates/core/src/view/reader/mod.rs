@@ -1866,6 +1866,15 @@ impl Reader {
                                              EntryId::ToggleDithered,
                                              context.fb.dithered()));
 
+            entries.push(EntryKind::Command("Disable Touchscreen".to_string(),
+                                            EntryId::DisableTouchscreen));
+
+            entries.push(EntryKind::Command("Connect Bluetooth Remote".to_string(),
+                                            EntryId::ConnectBluetoothRemote));
+
+            entries.push(EntryKind::Command("Font & Layout".to_string(),
+                                            EntryId::ToggleToolBar));
+
             let mut title_menu = Menu::new(rect, ViewId::TitleMenu, MenuKind::DropDown, entries, context);
             title_menu.child_mut(1)
                       .downcast_mut::<MenuEntry>().unwrap()
