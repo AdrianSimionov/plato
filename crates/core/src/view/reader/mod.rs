@@ -2952,7 +2952,7 @@ impl View for Reader {
                 true
             },
             Event::Gesture(GestureEvent::Diamond(_)) => {
-                self.toggle_bars(None, hub, rq, context);
+                self.toggle_bars(Some(true), hub, rq, context);
                 true
             },
             Event::Gesture(GestureEvent::HoldButtonShort(code, ..)) => {
@@ -3320,7 +3320,7 @@ impl View for Reader {
                                 Dir::West => self.directional_scroll(pt!(-dx, 0), hub, rq, context),
                             }
                         },
-                        Region::Center => self.toggle_bars(None, hub, rq, context),
+                        Region::Center => self.toggle_bars(Some(true), hub, rq, context),
                     }
 
                     return true;
@@ -3395,16 +3395,16 @@ impl View for Reader {
                             },
                             Dir::South => match context.settings.reader.south_strip {
                                 SouthStripAction::ToggleBars => {
-                                    self.toggle_bars(None, hub, rq, context);
+                                    self.toggle_bars(Some(true), hub, rq, context);
                                 }
                                 SouthStripAction::NextPage => {
                                     self.go_to_neighbor(CycleDir::Next, hub, rq, context);
                                 }
                             },
-                            Dir::North => self.toggle_bars(None, hub, rq, context),
+                            Dir::North => self.toggle_bars(Some(true), hub, rq, context),
                         }
                     },
-                    Region::Center => self.toggle_bars(None, hub, rq, context),
+                    Region::Center => self.toggle_bars(Some(true), hub, rq, context),
                 }
 
                 true
@@ -4347,11 +4347,11 @@ impl View for Reader {
     }
 
     fn rect(&self) -> &Rectangle {
-        &self.rect
+        &self.screen_rect
     }
 
     fn rect_mut(&mut self) -> &mut Rectangle {
-        &mut self.rect
+        &mut self.screen_rect
     }
 
     fn children(&self) -> &Vec<Box<dyn View>> {
