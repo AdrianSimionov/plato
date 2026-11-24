@@ -4074,20 +4074,22 @@ impl View for Reader {
     }
 
     fn render(&self, fb: &mut dyn Framebuffer, rect: Rectangle, _fonts: &mut Fonts) {
-        fb.draw_rectangle(&rect, WHITE);
+        let offset = pt!(self.rect.min.x, self.rect.min.y);
+        let clear_rect = rect.intersection(&self.rect).unwrap_or(self.rect);
+        fb.draw_rectangle(&clear_rect, WHITE);
 
         for chunk in &self.chunks {
             let Resource { ref pixmap, scale, .. } = self.cache[&chunk.location];
-            let chunk_rect = chunk.frame - chunk.frame.min + chunk.position;
+            let chunk_rect = chunk.frame - chunk.frame.min + chunk.position + offset;
 
             if let Some(region_rect) = rect.intersection(&chunk_rect) {
-                let chunk_frame = region_rect - chunk.position + chunk.frame.min;
+                let chunk_frame = region_rect - chunk_rect.min + chunk.frame.min;
                 let chunk_position = region_rect.min;
                 fb.draw_framed_pixmap_contrast(pixmap, &chunk_frame, chunk_position, self.contrast.exponent, self.contrast.gray);
 
                 if let Some(rects) = self.noninverted_regions.get(&chunk.location) {
                     for r in rects {
-                        let rect = (*r * scale).to_rect() - chunk.frame.min + chunk.position;
+                        let rect = (*r * scale).to_rect() - chunk.frame.min + chunk_rect.min;
                         if let Some(ref image_rect) = rect.intersection(&region_rect) {
                             fb.invert_region(image_rect);
                         }
@@ -4098,7 +4100,7 @@ impl View for Reader {
                     for rects in groups {
                         let mut last_rect: Option<Rectangle> = None;
                         for r in rects {
-                            let rect = (*r * scale).to_rect() - chunk.frame.min + chunk.position;
+                            let rect = (*r * scale).to_rect() - chunk.frame.min + chunk_rect.min;
                             if let Some(ref search_rect) = rect.intersection(&region_rect) {
                                 fb.invert_region(search_rect);
                             }
@@ -4129,7 +4131,7 @@ impl View for Reader {
                         if let Some(text) = self.text.get(&chunk.location) {
                             let mut last_rect: Option<Rectangle> = None;
                             for word in text.iter().filter(|w| w.location >= start && w.location <= end) {
-                                let rect = (word.rect * scale).to_rect() - chunk.frame.min + chunk.position;
+                                let rect = (word.rect * scale).to_rect() - chunk.frame.min + chunk_rect.min;
                                 if let Some(ref sel_rect) = rect.intersection(&region_rect) {
                                     fb.shift_region(sel_rect, drift);
                                 }
@@ -4159,7 +4161,7 @@ impl View for Reader {
                     if let Some(text) = self.text.get(&chunk.location) {
                         let mut last_rect: Option<Rectangle> = None;
                         for word in text.iter().filter(|w| w.location >= sel.start && w.location <= sel.end) {
-                            let rect = (word.rect * scale).to_rect() - chunk.frame.min + chunk.position;
+                            let rect = (word.rect * scale).to_rect() - chunk.frame.min + chunk_rect.min;
                             if let Some(ref sel_rect) = rect.intersection(&region_rect) {
                                 fb.invert_region(sel_rect);
                             }
