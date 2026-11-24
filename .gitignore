@@ -1,5 +1,7 @@
 **/*.rs.bk
 /target
+/target-koxtc
+/plato-kobo
 /extra
 /archives
 /resources
