@@ -735,6 +735,7 @@ pub fn run() -> Result<(), Error> {
                 let path = info.file.path.clone();
                 if let Some(r) = Reader::new(context.fb.rect(), *info, &tx, &mut context) {
                     let mut next_view = Box::new(r) as Box<dyn View>;
+            next_view.resize(context.fb.rect(), &tx, &mut rq, &mut context);
                     transfer_notifications(view.as_mut(), next_view.as_mut(), &mut rq, &mut context);
                     history.push(HistoryItem {
                         view,
@@ -768,6 +769,7 @@ pub fn run() -> Result<(), Error> {
                 let html = sys_info_as_html();
                 let r = Reader::from_html(context.fb.rect(), &html, None, &tx, &mut context);
                 let mut next_view = Box::new(r) as Box<dyn View>;
+            next_view.resize(context.fb.rect(), &tx, &mut rq, &mut context);
                 transfer_notifications(view.as_mut(), next_view.as_mut(), &mut rq, &mut context);
                 history.push(HistoryItem {
                     view,
@@ -781,6 +783,7 @@ pub fn run() -> Result<(), Error> {
                 view.children_mut().retain(|child| !child.is::<Menu>());
                 let r = Reader::from_html(context.fb.rect(), html, link_uri.as_deref(), &tx, &mut context);
                 let mut next_view = Box::new(r) as Box<dyn View>;
+            next_view.resize(context.fb.rect(), &tx, &mut rq, &mut context);
                 transfer_notifications(view.as_mut(), next_view.as_mut(), &mut rq, &mut context);
                 history.push(HistoryItem {
                     view,

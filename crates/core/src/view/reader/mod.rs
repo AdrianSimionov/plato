@@ -12,6 +12,7 @@ use std::sync::atomic::Ordering as AtomicOrdering;
 use std::path::PathBuf;
 use std::io::prelude::*;
 use std::fs::OpenOptions;
+use std::time::Instant;
 use std::collections::{VecDeque, BTreeMap};
 use fxhash::{FxHashMap, FxHashSet};
 use chrono::Local;
@@ -65,9 +66,89 @@ const ANNOTATION_DRIFT: u8 =  0x44;
 const HIGHLIGHT_DRIFT: u8 =  0x22;
 const MEM_SCHEME: &str = "mem:";
 
+fn content_rect(rect: Rectangle) -> Rectangle {
+    let dpi = CURRENT_DEVICE.dpi;
+    let thickness = scale_by_dpi(THICKNESS_MEDIUM, dpi) as i32;
+    let (small_thickness, big_thickness) = halves(thickness);
+    let small_height = scale_by_dpi(SMALL_BAR_HEIGHT, dpi) as i32;
+    rect![
+        rect.min.x,
+        rect.min.y + small_height + big_thickness,
+        rect.max.x,
+        rect.max.y - small_height - small_thickness
+    ]
+}
+
+pub struct ReadingTimer {
+    path: PathBuf,
+    date: String,
+    seconds: u64,
+    last: Instant,
+}
+
+impl ReadingTimer {
+    fn new(path: PathBuf) -> ReadingTimer {
+        let mut timer = ReadingTimer {
+            path,
+            date: Local::now().format("%Y-%m-%d").to_string(),
+            seconds: 0,
+            last: Instant::now(),
+        };
+        timer.load();
+        timer
+    }
+
+    fn load(&mut self) {
+        if let Ok(text) = std::fs::read_to_string(&self.path) {
+            let mut parts = text.split_whitespace();
+            if let (Some(date), Some(seconds)) = (parts.next(), parts.next()) {
+                if date == self.date {
+                    self.seconds = seconds.parse().unwrap_or(0);
+                }
+            }
+        }
+    }
+
+    fn save(&self) {
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&self.path, format!("{} {}\n", self.date, self.seconds));
+    }
+
+    fn tick(&mut self) {
+        let date = Local::now().format("%Y-%m-%d").to_string();
+        let elapsed = self.last.elapsed().as_secs();
+        if date != self.date {
+            self.date = date;
+            self.seconds = 0;
+        } else {
+            self.seconds += elapsed;
+        }
+        self.last = Instant::now();
+        self.save();
+    }
+
+    fn display(&self) -> String {
+        let minutes = self.seconds / 60;
+        if minutes < 60 {
+            format!("Read: {} min", minutes)
+        } else {
+            format!("Read: {} h {:02} min", minutes / 60, minutes % 60)
+        }
+    }
+}
+
+impl Drop for ReadingTimer {
+    fn drop(&mut self) {
+        self.tick();
+    }
+}
+
 pub struct Reader {
     id: Id,
     rect: Rectangle,
+    screen_rect: Rectangle,
     children: Vec<Box<dyn View>>,
     doc: Arc<Mutex<Box<dyn Document>>>,
     cache: BTreeMap<usize, Resource>,                // Cached page pixmaps.
@@ -93,6 +174,7 @@ pub struct Reader {
     reflowable: bool,
     ephemeral: bool,
     finished: bool,
+    reading_timer: ReadingTimer,
 }
 
 #[derive(Debug)]
@@ -245,7 +327,9 @@ impl Reader {
         let path = context.library.home.join(&info.file.path);
 
         open(&path).and_then(|mut doc| {
-            let (width, height) = context.display.dims;
+            let screen_rect = rect;
+            let rect = content_rect(screen_rect);
+            let (width, height) = (rect.width(), rect.height());
             let font_size = info.reader.as_ref().and_then(|r| r.font_size)
                                 .unwrap_or(settings.reader.font_size);
 
@@ -365,6 +449,7 @@ impl Reader {
             Some(Reader {
                 id,
                 rect,
+                screen_rect,
                 children: Vec::new(),
                 doc: Arc::new(Mutex::new(doc)),
                 cache: BTreeMap::new(),
@@ -390,6 +475,7 @@ impl Reader {
                 ephemeral: false,
                 reflowable,
                 finished: false,
+                reading_timer: ReadingTimer::new(context.library.home.join(".adds").join("plato").join("reading-time")),
             })
         })
     }
@@ -407,7 +493,9 @@ impl Reader {
         };
 
         let mut doc = HtmlDocument::new_from_memory(html);
-        let (width, height) = context.display.dims;
+        let screen_rect = rect;
+        let rect = content_rect(screen_rect);
+        let (width, height) = (rect.width(), rect.height());
         let font_size = context.settings.reader.font_size;
         doc.layout(width, height, font_size, CURRENT_DEVICE.dpi);
         let pages_count = doc.pages_count();
@@ -430,6 +518,7 @@ impl Reader {
         Reader {
             id,
             rect,
+            screen_rect,
             children: Vec::new(),
             doc: Arc::new(Mutex::new(Box::new(doc))),
             cache: BTreeMap::new(),
@@ -455,6 +544,7 @@ impl Reader {
             ephemeral: true,
             reflowable: true,
             finished: false,
+            reading_timer: ReadingTimer::new(context.library.home.join(".adds").join("plato").join("reading-time")),
         }
     }
 
@@ -949,6 +1039,8 @@ impl Reader {
             };
             bottom_bar.update_chapter_label(title, progress, rq);
             bottom_bar.update_page_label(self.current_page, self.pages_count, rq);
+            let time = self.reading_timer.display();
+            bottom_bar.update_time_label(&time, rq);
             bottom_bar.update_icons(&neighbors, rq);
         }
     }
@@ -1368,6 +1460,8 @@ impl Reader {
 
             let separator = Filler::new(sp_rect, BLACK);
             self.children.insert(2, Box::new(separator) as Box<dyn View>);
+            rq.add(RenderData::new(self.child(2).id(), *self.child(2).rect(), UpdateMode::Gui));
+            rq.add(RenderData::new(self.child(3).id(), *self.child(3).rect(), UpdateMode::Gui));
         }
     }
 
@@ -1610,6 +1704,17 @@ impl Reader {
 
             for i in 0..=index {
                 rq.add(RenderData::new(self.child(i).id(), *self.child(i).rect(), UpdateMode::Gui));
+            }
+
+            if let Some(index) = locate::<BottomBar>(self) {
+                let time = self.reading_timer.display();
+                self.children[index].as_mut().downcast_mut::<BottomBar>().unwrap().update_time_label(&time, rq);
+            }
+
+            drop(doc);
+
+            if locate::<ToolBar>(self).is_some() {
+                self.toggle_tool_bar(false, rq, context);
             }
         }
     }
@@ -2704,6 +2809,14 @@ impl Reader {
 impl View for Reader {
     fn handle_event(&mut self, evt: &Event, hub: &Hub, _bus: &mut Bus, rq: &mut RenderQueue, context: &mut Context) -> bool {
         match *evt {
+            Event::ClockTick => {
+                self.reading_timer.tick();
+                if let Some(index) = locate::<TopBar>(self) {
+                    self.children[index].as_mut().downcast_mut::<TopBar>().unwrap().reseed(rq, context);
+                }
+                self.update_bottom_bar(rq);
+                true
+            },
             Event::Gesture(GestureEvent::Rotate { quarter_turns, .. }) if quarter_turns != 0 => {
                 let (_, dir) = CURRENT_DEVICE.mirroring_scheme();
                 let n = (4 + (context.display.rotation - dir * quarter_turns)) % 4;
@@ -4086,6 +4199,15 @@ impl View for Reader {
     }
 
     fn resize(&mut self, rect: Rectangle, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
+        let content = content_rect(rect);
+        self.screen_rect = rect;
+        if self.children.is_empty() {
+            let previous = self.rect;
+            self.rect = rect;
+            self.toggle_bars(Some(true), hub, rq, context);
+            self.toggle_tool_bar(false, rq, context);
+            self.rect = previous;
+        }
         if !self.children.is_empty() {
             let dpi = CURRENT_DEVICE.dpi;
             let thickness = scale_by_dpi(THICKNESS_MEDIUM, dpi) as i32;
@@ -4185,26 +4307,26 @@ impl View for Reader {
         match self.view_port.zoom_mode {
             ZoomMode::FitToWidth => {
                 // Apply the scale change.
-                let ratio = (rect.width() as i32 - 2 * self.view_port.margin_width) as f32 /
+                let ratio = (content.width() as i32 - 2 * self.view_port.margin_width) as f32 /
                             (self.rect.width() as i32 - 2 * self.view_port.margin_width) as f32;
                 self.view_port.page_offset.y = (self.view_port.page_offset.y as f32 * ratio) as i32;
             },
             ZoomMode::Custom(_) => {
                 // Keep the center still.
-                self.view_port.page_offset += pt!(self.rect.width() as i32 - rect.width() as i32,
-                                                  self.rect.height() as i32 - rect.height() as i32) / 2;
+                self.view_port.page_offset += pt!(self.rect.width() as i32 - content.width() as i32,
+                                                  self.rect.height() as i32 - content.height() as i32) / 2;
             },
             _ => (),
         }
 
-        self.rect = rect;
+        self.rect = content;
 
         if self.reflowable {
             let font_size = self.info.reader.as_ref()
                                 .and_then(|r| r.font_size)
                                 .unwrap_or(context.settings.reader.font_size);
             let mut doc = self.doc.lock().unwrap();
-            doc.layout(rect.width(), rect.height(), font_size, CURRENT_DEVICE.dpi);
+            doc.layout(content.width(), content.height(), font_size, CURRENT_DEVICE.dpi);
             let current_page = self.current_page.min(doc.pages_count() - 1);
             if let Some(location) = doc.resolve_location(Location::Exact(current_page)) {
                 self.current_page = location;

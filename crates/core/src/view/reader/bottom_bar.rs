@@ -3,6 +3,8 @@ use crate::view::{View, Event, Hub, Bus, Id, ID_FEEDER, RenderQueue, RenderData}
 use crate::view::icon::Icon;
 use crate::view::filler::Filler;
 use crate::view::page_label::PageLabel;
+use crate::view::label::Label;
+use crate::view::Align;
 use super::chapter_label::ChapterLabel;
 use crate::gesture::GestureEvent;
 use crate::input::DeviceEvent;
@@ -41,11 +43,11 @@ impl BottomBar {
             children.push(Box::new(prev_icon) as Box<dyn View>);
         }
 
-        let (small_half_width, big_half_width) = halves(rect.width() as i32 - 2 * side);
+        let third = (rect.width() as i32 - 2 * side) / 3;
 
 
         let chapter_rect = rect![pt!(rect.min.x + side, rect.min.y),
-                                 pt!(rect.min.x + side + small_half_width, rect.max.y)];
+                                 pt!(rect.min.x + side + third, rect.max.y)];
 
         let rtoc = toc.or_else(|| doc.toc());
         let chapter = rtoc.as_ref()
@@ -59,7 +61,12 @@ impl BottomBar {
                                               progress);
         children.push(Box::new(chapter_label) as Box<dyn View>);
 
-        let page_label = PageLabel::new(rect![pt!(rect.max.x - side - big_half_width, rect.min.y),
+        let time_rect = rect![pt!(rect.min.x + side + third, rect.min.y),
+                              pt!(rect.min.x + side + 2 * third, rect.max.y)];
+        let time_label = Label::new(time_rect, String::new(), Align::Center);
+        children.push(Box::new(time_label) as Box<dyn View>);
+
+        let page_label = PageLabel::new(rect![pt!(rect.max.x - side - third, rect.min.y),
                                               pt!(rect.max.x - side, rect.max.y)],
                                         current_page,
                                         pages_count,
@@ -93,8 +100,13 @@ impl BottomBar {
     }
 
     pub fn update_page_label(&mut self, current_page: usize, pages_count: usize, rq: &mut RenderQueue) {
-        let page_label = self.child_mut(2).downcast_mut::<PageLabel>().unwrap();
+        let page_label = self.child_mut(3).downcast_mut::<PageLabel>().unwrap();
         page_label.update(current_page, pages_count, rq);
+    }
+
+    pub fn update_time_label(&mut self, time: &str, rq: &mut RenderQueue) {
+        let time_label = self.child_mut(2).downcast_mut::<Label>().unwrap();
+        time_label.update(time, rq);
     }
 
     pub fn update_icons(&mut self, neighbors: &Neighbors, rq: &mut RenderQueue) {
@@ -152,17 +164,20 @@ impl View for BottomBar {
 
     fn resize(&mut self, rect: Rectangle, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
         let side = rect.height() as i32;
-        let (small_half_width, big_half_width) = halves(rect.width() as i32 - 2 * side);
+        let third = (rect.width() as i32 - 2 * side) / 3;
         let prev_rect = rect![rect.min, rect.min + side];
         self.children[0].resize(prev_rect, hub, rq, context);
         let chapter_rect = rect![pt!(rect.min.x + side, rect.min.y),
-                                 pt!(rect.min.x + side + small_half_width, rect.max.y)];
+                                 pt!(rect.min.x + side + third, rect.max.y)];
         self.children[1].resize(chapter_rect, hub, rq, context);
-        let page_label_rect = rect![pt!(rect.max.x - side - big_half_width, rect.min.y),
+        let time_rect = rect![pt!(rect.min.x + side + third, rect.min.y),
+                              pt!(rect.min.x + side + 2 * third, rect.max.y)];
+        self.children[2].resize(time_rect, hub, rq, context);
+        let page_label_rect = rect![pt!(rect.max.x - side - third, rect.min.y),
                                     pt!(rect.max.x - side, rect.max.y)];
-        self.children[2].resize(page_label_rect, hub, rq, context);
+        self.children[3].resize(page_label_rect, hub, rq, context);
         let next_rect = rect![rect.max - side, rect.max];
-        self.children[3].resize(next_rect, hub, rq, context);
+        self.children[4].resize(next_rect, hub, rq, context);
         self.rect = rect;
     }
 
