@@ -292,7 +292,11 @@ pub fn parse_gesture_events(rx: &Receiver<DeviceEvent>, ty: &Sender<Event>) {
                     }
                 }
             },
-            DeviceEvent::Button { status: ButtonStatus::Pressed, code, time } => {
+            DeviceEvent::Button { status: ButtonStatus::Pressed, code, time, is_dynamic } => {
+                if is_dynamic {
+                    continue;
+                }
+
                 let mut bt = buttons.lock().unwrap();
                 bt.insert(code, time);
                 let ty = ty.clone();
@@ -318,7 +322,11 @@ pub fn parse_gesture_events(rx: &Receiver<DeviceEvent>, ty: &Sender<Event>) {
                     }
                 });
             },
-            DeviceEvent::Button { status: ButtonStatus::Released, code, .. } => {
+            DeviceEvent::Button { status: ButtonStatus::Released, code, is_dynamic, .. } => {
+                if is_dynamic {
+                    continue;
+                }
+
                 let mut bt = buttons.lock().unwrap();
                 bt.remove(&code);
             },

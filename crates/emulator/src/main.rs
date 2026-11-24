@@ -310,6 +310,7 @@ fn main() -> Result<(), Error> {
                             time: seconds(timestamp),
                             code,
                             status: ButtonStatus::Released,
+                            is_dynamic: false,
                         }).ok();
                     }
                 },
@@ -340,6 +341,7 @@ fn main() -> Result<(), Error> {
                                             time: seconds(timestamp),
                                             code,
                                             status,
+                                            is_dynamic: false,
                                         }).ok();
                                     }
                                 },

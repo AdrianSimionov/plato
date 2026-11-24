@@ -7,7 +7,10 @@ use std::fs::File;
 use std::sync::mpsc::{self, Sender, Receiver};
 use std::os::unix::io::AsRawFd;
 use std::ffi::CString;
+use std::time::{Duration, Instant};
+use std::collections::HashSet;
 use fxhash::FxHashMap;
+use nix::{ioctl_read, ioctl_read_buf};
 use crate::framebuffer::Display;
 use crate::settings::ButtonScheme;
 use crate::device::CURRENT_DEVICE;
@@ -54,6 +57,14 @@ pub const KEY_HOME: u16 = 102;
 pub const KEY_LIGHT: u16 = 90;
 pub const KEY_BACKWARD: u16 = 193;
 pub const KEY_FORWARD: u16 = 194;
+pub const KEY_UP: u16 = 103;
+pub const KEY_PAGEUP: u16 = 104;
+pub const KEY_LEFT: u16 = 105;
+pub const KEY_RIGHT: u16 = 106;
+pub const KEY_DOWN: u16 = 108;
+pub const KEY_PAGEDOWN: u16 = 109;
+pub const KEY_NEXTSONG: u16 = 163;
+pub const KEY_PREVIOUSSONG: u16 = 165;
 pub const PEN_ERASE: u16 = 331;
 pub const PEN_HIGHLIGHT: u16 = 332;
 pub const SLEEP_COVER: [u16; 2] = [59, 35];
@@ -87,6 +98,11 @@ pub struct InputEvent {
     pub kind: u16, // type
     pub code: u16,
     pub value: i32,
+}
+
+pub struct TaggedInputEvent {
+    pub event: InputEvent,
+    pub is_dynamic: bool,
 }
 
 // Handle different touch protocols
@@ -143,7 +159,15 @@ pub enum ButtonCode {
 }
 
 impl ButtonCode {
-    fn from_raw(code: u16, rotation: i8, button_scheme: ButtonScheme) -> ButtonCode {
+    fn from_raw(code: u16, rotation: i8, button_scheme: ButtonScheme, is_dynamic: bool) -> ButtonCode {
+        if is_dynamic {
+            return match code {
+                KEY_BACKWARD | KEY_LEFT | KEY_UP | KEY_PAGEUP | KEY_PREVIOUSSONG => ButtonCode::Backward,
+                KEY_FORWARD | KEY_RIGHT | KEY_DOWN | KEY_PAGEDOWN | KEY_NEXTSONG => ButtonCode::Forward,
+                KEY_HOME => ButtonCode::Home,
+                _ => ButtonCode::Raw(code),
+            }
+        }
         match code {
             KEY_POWER => ButtonCode::Power,
             KEY_HOME => ButtonCode::Home,
@@ -169,25 +193,31 @@ fn resolve_button_direction(mut direction: LinearDir, rotation: i8, button_schem
     ButtonCode::Backward
 }
 
-pub fn display_rotate_event(n: i8) -> InputEvent {
+pub fn display_rotate_event(n: i8) -> TaggedInputEvent {
     let mut tp = libc::timeval { tv_sec: 0, tv_usec: 0 };
     unsafe { libc::gettimeofday(&mut tp, ptr::null_mut()); }
-    InputEvent {
-        time: tp,
-        kind: EV_KEY,
-        code: KEY_ROTATE_DISPLAY,
-        value: n as i32,
+    TaggedInputEvent {
+        event: InputEvent {
+            time: tp,
+            kind: EV_KEY,
+            code: KEY_ROTATE_DISPLAY,
+            value: n as i32,
+        },
+        is_dynamic: false,
     }
 }
 
-pub fn button_scheme_event(v: i32) -> InputEvent {
+pub fn button_scheme_event(v: i32) -> TaggedInputEvent {
     let mut tp = libc::timeval { tv_sec: 0, tv_usec: 0 };
     unsafe { libc::gettimeofday(&mut tp, ptr::null_mut()); }
-    InputEvent {
-        time: tp,
-        kind: EV_KEY,
-        code: KEY_BUTTON_SCHEME,
-        value: v,
+    TaggedInputEvent {
+        event: InputEvent {
+            time: tp,
+            kind: EV_KEY,
+            code: KEY_BUTTON_SCHEME,
+            value: v,
+        },
+        is_dynamic: false,
     }
 }
 
@@ -203,6 +233,7 @@ pub enum DeviceEvent {
         time: f64,
         code: ButtonCode,
         status: ButtonStatus,
+        is_dynamic: bool,
     },
     Plug(PowerSource),
     Unplug(PowerSource),
@@ -223,46 +254,196 @@ pub fn seconds(time: libc::timeval) -> f64 {
     time.tv_sec as f64 + time.tv_usec as f64 / 1e6
 }
 
-pub fn raw_events(paths: Vec<String>) -> (Sender<InputEvent>, Receiver<InputEvent>) {
+ioctl_read!(eviocgid, b'E', 0x02, InputId);
+
+#[repr(C)]
+struct InputId {
+    bustype: u16,
+    vendor: u16,
+    product: u16,
+    version: u16,
+}
+
+fn get_device_identity(path: &str) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let fd = file.as_raw_fd();
+    let mut id = InputId {
+        bustype: 0,
+        vendor: 0,
+        product: 0,
+        version: 0,
+    };
+    if unsafe { eviocgid(fd, &mut id) }.is_ok() && (id.bustype != 0 || id.vendor != 0 || id.product != 0) {
+        return Some(format!("id:{:04x}:{:04x}:{:04x}:{:04x}", id.bustype, id.vendor, id.product, id.version));
+    }
+    None
+}
+
+ioctl_read_buf!(eviocgbit_ev, b'E', 0x20, u8);
+
+fn is_keyboard_device(path: &str) -> bool {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    let fd = file.as_raw_fd();
+    let mut evbits = [0u8; 4];
+    match unsafe { eviocgbit_ev(fd, &mut evbits) } {
+        Ok(len) if len > 0 => (evbits[0] & (1 << 1)) != 0,
+        _ => false,
+    }
+}
+
+fn scan_dynamic_keyboards(static_paths: &[String], existing_dynamic: &[String], blacklisted_paths: &mut HashSet<String>) -> Vec<String> {
+    let mut keyboards = Vec::new();
+    let mut seen_identities = HashSet::new();
+
+    for path in static_paths.iter().chain(existing_dynamic.iter()) {
+        if let Some(identity) = get_device_identity(path) {
+            seen_identities.insert(identity);
+        }
+    }
+
+    let entries = match std::fs::read_dir("/dev/input") {
+        Ok(entries) => entries,
+        Err(_) => return keyboards,
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let path_str = match path.to_str() {
+            Some(path) => path,
+            None => continue,
+        };
+        if !path_str.starts_with("/dev/input/event") {
+            continue;
+        }
+        if static_paths.iter().any(|p| p == path_str)
+            || existing_dynamic.iter().any(|p| p == path_str)
+            || blacklisted_paths.contains(path_str) {
+            continue;
+        }
+        if is_keyboard_device(path_str) {
+            if let Some(identity) = get_device_identity(path_str) {
+                if seen_identities.insert(identity) {
+                    keyboards.push(path_str.to_string());
+                } else {
+                    blacklisted_paths.insert(path_str.to_string());
+                }
+            }
+        }
+    }
+
+    keyboards
+}
+
+pub fn raw_events(paths: Vec<String>) -> (Sender<TaggedInputEvent>, Receiver<TaggedInputEvent>) {
     let (tx, rx) = mpsc::channel();
     let tx2 = tx.clone();
-    thread::spawn(move || parse_raw_events(&paths, &tx));
+    thread::spawn(move || parse_raw_events(&paths, &tx).ok());
     (tx2, rx)
 }
 
-pub fn parse_raw_events(paths: &[String], tx: &Sender<InputEvent>) -> Result<(), Error> {
-    let mut files = Vec::new();
-    let mut pfds = Vec::new();
+pub fn parse_raw_events(paths: &[String], tx: &Sender<TaggedInputEvent>) -> Result<(), Error> {
+    let mut static_files = Vec::new();
+    let mut static_pfds = Vec::new();
+    let static_paths: Vec<String> = paths.to_vec();
 
     for path in paths.iter() {
         let file = File::open(path)
                         .with_context(|| format!("can't open input file {}", path))?;
         let fd = file.as_raw_fd();
-        files.push(file);
-        pfds.push(libc::pollfd {
+        static_files.push(file);
+        static_pfds.push(libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,
         });
     }
 
+    let mut dynamic_files: Vec<File> = Vec::new();
+    let mut dynamic_pfds: Vec<libc::pollfd> = Vec::new();
+    let mut dynamic_paths: Vec<String> = Vec::new();
+    let mut blacklisted_paths: HashSet<String> = HashSet::new();
+
+    let mut last_scan = Instant::now() - Duration::from_secs(10);
+    const SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
     loop {
-        let ret = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+        if last_scan.elapsed() >= SCAN_INTERVAL {
+            last_scan = Instant::now();
+            for path in scan_dynamic_keyboards(&static_paths, &dynamic_paths, &mut blacklisted_paths) {
+                if let Ok(file) = File::open(&path) {
+                    let fd = file.as_raw_fd();
+                    dynamic_pfds.push(libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                    dynamic_files.push(file);
+                    dynamic_paths.push(path);
+                }
+            }
+        }
+
+        let mut all_pfds: Vec<libc::pollfd> = static_pfds.clone();
+        all_pfds.extend(dynamic_pfds.iter().cloned());
+
+        let elapsed = last_scan.elapsed();
+        let timeout_ms = if elapsed >= SCAN_INTERVAL {
+            0
+        } else {
+            SCAN_INTERVAL.saturating_sub(elapsed).as_millis() as i32
+        };
+
+        let ret = unsafe { libc::poll(all_pfds.as_mut_ptr(), all_pfds.len() as libc::nfds_t, timeout_ms) };
         if ret < 0 {
             break;
         }
-        for (pfd, mut file) in pfds.iter().zip(&files) {
+
+        for (i, pfd) in all_pfds[..static_pfds.len()].iter().enumerate() {
             if pfd.revents & libc::POLLIN != 0 {
                 let mut input_event = MaybeUninit::<InputEvent>::uninit();
                 unsafe {
                     let event_slice = slice::from_raw_parts_mut(input_event.as_mut_ptr() as *mut u8,
                                                                 mem::size_of::<InputEvent>());
-                    if file.read_exact(event_slice).is_err() {
-                        break;
+                    if static_files[i].read_exact(event_slice).is_err() {
+                        continue;
                     }
-                    tx.send(input_event.assume_init()).ok();
+                    tx.send(TaggedInputEvent {
+                        event: input_event.assume_init(),
+                        is_dynamic: false,
+                    }).ok();
                 }
             }
+        }
+
+        let mut to_remove = Vec::new();
+        let dynamic_start = static_pfds.len();
+        for (i, pfd) in all_pfds[dynamic_start..].iter().enumerate() {
+            if pfd.revents & libc::POLLIN != 0 {
+                let mut input_event = MaybeUninit::<InputEvent>::uninit();
+                unsafe {
+                    let event_slice = slice::from_raw_parts_mut(input_event.as_mut_ptr() as *mut u8,
+                                                                mem::size_of::<InputEvent>());
+                    if dynamic_files[i].read_exact(event_slice).is_err() {
+                        to_remove.push(i);
+                        continue;
+                    }
+                    tx.send(TaggedInputEvent {
+                        event: input_event.assume_init(),
+                        is_dynamic: true,
+                    }).ok();
+                }
+            } else if pfd.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+                to_remove.push(i);
+            }
+        }
+
+        for &i in to_remove.iter().rev() {
+            dynamic_files.remove(i);
+            dynamic_pfds.remove(i);
+            dynamic_paths.remove(i);
         }
     }
 
@@ -327,7 +508,7 @@ fn parse_usb_events(tx: &Sender<DeviceEvent>) {
     }
 }
 
-pub fn device_events(rx: Receiver<InputEvent>, display: Display, button_scheme: ButtonScheme) -> Receiver<DeviceEvent> {
+pub fn device_events(rx: Receiver<TaggedInputEvent>, display: Display, button_scheme: ButtonScheme) -> Receiver<DeviceEvent> {
     let (ty, ry) = mpsc::channel();
     thread::spawn(move || parse_device_events(&rx, &ty, display, button_scheme));
     ry
@@ -347,7 +528,7 @@ impl Default for TouchState {
     }
 }
 
-pub fn parse_device_events(rx: &Receiver<InputEvent>, ty: &Sender<DeviceEvent>, display: Display, button_scheme: ButtonScheme) {
+pub fn parse_device_events(rx: &Receiver<TaggedInputEvent>, ty: &Sender<DeviceEvent>, display: Display, button_scheme: ButtonScheme) {
     let mut id = 0;
     let mut last_activity = -60;
     let Display { mut dims, mut rotation } = display;
@@ -373,7 +554,8 @@ pub fn parse_device_events(rx: &Receiver<InputEvent>, ty: &Sender<DeviceEvent>, 
 
     let mut button_scheme = button_scheme;
 
-    while let Ok(evt) = rx.recv() {
+    while let Ok(tagged_evt) = rx.recv() {
+        let evt = tagged_evt.event;
         if evt.kind == EV_ABS {
             if evt.code == ABS_MT_TRACKING_ID {
                 if evt.value >= 0 {
@@ -461,7 +643,16 @@ pub fn parse_device_events(rx: &Receiver<InputEvent>, ty: &Sender<DeviceEvent>, 
                 packets.clear();
             }
         } else if evt.kind == EV_KEY {
-            if SLEEP_COVER.contains(&evt.code) {
+            if tagged_evt.is_dynamic {
+                if let Some(button_status) = ButtonStatus::try_from_raw(evt.value) {
+                    ty.send(DeviceEvent::Button {
+                        time: seconds(evt.time),
+                        code: ButtonCode::from_raw(evt.code, rotation, button_scheme, true),
+                        status: button_status,
+                        is_dynamic: true,
+                    }).ok();
+                }
+            } else if SLEEP_COVER.contains(&evt.code) {
                 if evt.value == VAL_PRESS {
                     ty.send(DeviceEvent::CoverOn).ok();
                 } else if evt.value == VAL_RELEASE {
@@ -492,8 +683,9 @@ pub fn parse_device_events(rx: &Receiver<InputEvent>, ty: &Sender<DeviceEvent>, 
                 if let Some(button_status) = ButtonStatus::try_from_raw(evt.value) {
                     ty.send(DeviceEvent::Button {
                         time: seconds(evt.time),
-                        code: ButtonCode::from_raw(evt.code, rotation, button_scheme),
+                        code: ButtonCode::from_raw(evt.code, rotation, button_scheme, false),
                         status: button_status,
+                        is_dynamic: false,
                     }).unwrap();
                 }
             }

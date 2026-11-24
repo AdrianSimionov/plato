@@ -2842,7 +2842,27 @@ impl View for Reader {
                 self.held_buttons.insert(code);
                 true
             },
-            Event::Device(DeviceEvent::Button { code, status: ButtonStatus::Released, .. }) => {
+            Event::Device(DeviceEvent::Button { code, status: ButtonStatus::Pressed, is_dynamic: true, .. }) => {
+                match code {
+                    ButtonCode::Backward => {
+                        if self.search.is_none() {
+                            self.go_to_neighbor(CycleDir::Previous, hub, rq, context);
+                        } else {
+                            self.go_to_results_neighbor(CycleDir::Previous, hub, rq, context);
+                        }
+                    },
+                    ButtonCode::Forward => {
+                        if self.search.is_none() {
+                            self.go_to_neighbor(CycleDir::Next, hub, rq, context);
+                        } else {
+                            self.go_to_results_neighbor(CycleDir::Next, hub, rq, context);
+                        }
+                    },
+                    _ => (),
+                }
+                true
+            },
+            Event::Device(DeviceEvent::Button { code, status: ButtonStatus::Released, is_dynamic: false, .. }) => {
                 if !self.held_buttons.remove(&code) {
                     match code {
                         ButtonCode::Backward => {
