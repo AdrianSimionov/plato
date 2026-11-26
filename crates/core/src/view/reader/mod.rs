@@ -84,6 +84,7 @@ pub struct ReadingTimer {
     date: String,
     seconds: u64,
     last: Instant,
+    paused: bool,
 }
 
 impl ReadingTimer {
@@ -93,6 +94,7 @@ impl ReadingTimer {
             date: Local::now().format("%Y-%m-%d").to_string(),
             seconds: 0,
             last: Instant::now(),
+            paused: false,
         };
         timer.load();
         timer
@@ -117,6 +119,11 @@ impl ReadingTimer {
     }
 
     fn tick(&mut self) {
+        if self.paused {
+            self.paused = false;
+            self.last = Instant::now();
+            return;
+        }
         let date = Local::now().format("%Y-%m-%d").to_string();
         let elapsed = self.last.elapsed().as_secs();
         if date != self.date {
@@ -127,6 +134,16 @@ impl ReadingTimer {
         }
         self.last = Instant::now();
         self.save();
+    }
+
+    fn pause(&mut self) {
+        self.tick();
+        self.paused = true;
+    }
+
+    fn resume(&mut self) {
+        self.paused = false;
+        self.last = Instant::now();
     }
 
     fn display(&self) -> String {
@@ -4030,6 +4047,7 @@ impl View for Reader {
                 false
             },
             Event::Reseed => {
+                self.reading_timer.resume();
                 self.reseed(rq, context);
                 true
             },
@@ -4047,8 +4065,12 @@ impl View for Reader {
             },
             Event::Select(EntryId::Quit) |
             Event::Select(EntryId::Reboot) |
-            Event::Back |
+            Event::Back => {
+                self.quit(context);
+                false
+            },
             Event::Suspend => {
+                self.reading_timer.pause();
                 self.quit(context);
                 false
             },

@@ -43,7 +43,7 @@ impl View for Clock {
         match *evt {
             Event::ClockTick => {
                 self.update(rq);
-                true
+                false
             },
             Event::Gesture(GestureEvent::Tap(center)) if self.rect.includes(center) => {
                 bus.push_back(Event::ToggleNear(ViewId::ClockMenu, self.rect));
