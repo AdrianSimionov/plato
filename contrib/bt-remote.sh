@@ -96,45 +96,65 @@ dbus --dest="$DBUS" / com.kobo.bluetooth.BluedroidManager1.On
 dbus --dest="$DBUS" "$ADAPTER" org.freedesktop.DBus.Properties.Set \
   string:org.bluez.Adapter1 string:Powered variant:boolean:true
 
+# The daemon may still be coming up right after Nickel exits, so keep asking
+# it to power the adapter instead of giving up on the first failed attempt.
 i=0
 while [ "$i" -lt 15 ]; do
   powered && break
   sleep 1
+  dbus --dest="$DBUS" / com.kobo.bluetooth.BluedroidManager1.On
+  dbus --dest="$DBUS" "$ADAPTER" org.freedesktop.DBus.Properties.Set \
+    string:org.bluez.Adapter1 string:Powered variant:boolean:true
   i=$((i + 1))
 done
 if ! powered; then
   log "adapter did not power on"
   exit 1
 fi
-log "adapter powered"
+log "adapter powered after $i attempt(s)"
 
-DEVPATH=$(find_remote)
-if [ -z "$DEVPATH" ]; then
-  log "remote not listed; scanning"
-  dbus --dest="$DBUS" "$ADAPTER" org.bluez.Adapter1.StartDiscovery
-  sleep 8
-  dbus --dest="$DBUS" "$ADAPTER" org.bluez.Adapter1.StopDiscovery
-  DEVPATH=$(find_remote)
-fi
-if [ -z "$DEVPATH" ]; then
-  log "paired Kobo Remote not found"
-  exit 1
-fi
-log "remote at $DEVPATH"
+connect_remote() {
+  devpath=$(find_remote)
+  if [ -z "$devpath" ]; then
+    log "remote not listed; scanning"
+    dbus --dest="$DBUS" "$ADAPTER" org.bluez.Adapter1.StartDiscovery
+    sleep 8
+    dbus --dest="$DBUS" "$ADAPTER" org.bluez.Adapter1.StopDiscovery
+    devpath=$(find_remote)
+  fi
+  if [ -z "$devpath" ]; then
+    return 1
+  fi
+  log "remote at $devpath"
 
-dbus --dest="$DBUS" "$DEVPATH" org.freedesktop.DBus.Properties.Set \
-  string:org.bluez.Device1 string:Trusted variant:boolean:true
-if ! connected "$DEVPATH"; then
-  dbus --dest="$DBUS" "$DEVPATH" org.bluez.Device1.Connect
-fi
+  dbus --dest="$DBUS" "$devpath" org.freedesktop.DBus.Properties.Set \
+    string:org.bluez.Device1 string:Trusted variant:boolean:true
+  if ! connected "$devpath"; then
+    dbus --dest="$DBUS" "$devpath" org.bluez.Device1.Connect
+  fi
 
-i=0
-while [ "$i" -lt 10 ]; do
-  connected "$DEVPATH" && break
-  sleep 1
-  i=$((i + 1))
+  j=0
+  while [ "$j" -lt 10 ]; do
+    connected "$devpath" && return 0
+    sleep 1
+    j=$((j + 1))
+  done
+  return 1
+}
+
+attempt=0
+connected_ok=0
+while [ "$attempt" -lt 3 ]; do
+  if connect_remote; then
+    connected_ok=1
+    break
+  fi
+  attempt=$((attempt + 1))
+  log "connection attempt $attempt failed"
+  sleep 2
 done
-if connected "$DEVPATH"; then
+
+if [ "$connected_ok" = 1 ]; then
   log "remote connected"
   echo connected > /tmp/plato-bt-status
 else

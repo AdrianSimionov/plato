@@ -14,6 +14,13 @@ export $(grep -sE '^(INTERFACE|WIFI_MODULE|DBUS_SESSION_BUS_ADDRESS|DBUS_SYSTEM_
 sync
 killall -TERM nickel hindenburg sickel fickel adobehost foxitpdf iink dhcpcd-dbus dhcpcd fmon > /dev/null 2>&1
 
+# Give Nickel time to release the Bluetooth adapter before we reset it.
+i=0
+while pidof -s nickel >/dev/null 2>&1 && [ "$i" -lt 10 ]; do
+	sleep 1
+	i=$((i + 1))
+done
+
 # Bring Bluetooth back up after Nickel exits and reconnect the paired remote.
 if [ -x ./bt-remote.sh ] ; then
 	./bt-remote.sh &

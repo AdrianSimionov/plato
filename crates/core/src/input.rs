@@ -4,6 +4,7 @@ use std::slice;
 use std::thread;
 use std::io::Read;
 use std::fs::File;
+use std::path::Path;
 use std::sync::mpsc::{self, Sender, Receiver};
 use std::os::unix::io::AsRawFd;
 use std::ffi::CString;
@@ -294,7 +295,7 @@ fn is_keyboard_device(path: &str) -> bool {
     }
 }
 
-fn scan_dynamic_keyboards(static_paths: &[String], existing_dynamic: &[String], blacklisted_paths: &mut HashSet<String>) -> Vec<String> {
+fn scan_dynamic_keyboards(static_paths: &[String], existing_dynamic: &[String]) -> Vec<String> {
     let mut keyboards = Vec::new();
     let mut seen_identities = HashSet::new();
 
@@ -319,16 +320,13 @@ fn scan_dynamic_keyboards(static_paths: &[String], existing_dynamic: &[String], 
             continue;
         }
         if static_paths.iter().any(|p| p == path_str)
-            || existing_dynamic.iter().any(|p| p == path_str)
-            || blacklisted_paths.contains(path_str) {
+            || existing_dynamic.iter().any(|p| p == path_str) {
             continue;
         }
         if is_keyboard_device(path_str) {
             if let Some(identity) = get_device_identity(path_str) {
                 if seen_identities.insert(identity) {
                     keyboards.push(path_str.to_string());
-                } else {
-                    blacklisted_paths.insert(path_str.to_string());
                 }
             }
         }
@@ -364,7 +362,6 @@ pub fn parse_raw_events(paths: &[String], tx: &Sender<TaggedInputEvent>) -> Resu
     let mut dynamic_files: Vec<File> = Vec::new();
     let mut dynamic_pfds: Vec<libc::pollfd> = Vec::new();
     let mut dynamic_paths: Vec<String> = Vec::new();
-    let mut blacklisted_paths: HashSet<String> = HashSet::new();
 
     let mut last_scan = Instant::now() - Duration::from_secs(10);
     const SCAN_INTERVAL: Duration = Duration::from_secs(1);
@@ -372,7 +369,20 @@ pub fn parse_raw_events(paths: &[String], tx: &Sender<TaggedInputEvent>) -> Resu
     loop {
         if last_scan.elapsed() >= SCAN_INTERVAL {
             last_scan = Instant::now();
-            for path in scan_dynamic_keyboards(&static_paths, &dynamic_paths, &mut blacklisted_paths) {
+
+            let mut stale = Vec::new();
+            for (i, path) in dynamic_paths.iter().enumerate() {
+                if !Path::new(path).exists() {
+                    stale.push(i);
+                }
+            }
+            for &i in stale.iter().rev() {
+                dynamic_files.remove(i);
+                dynamic_pfds.remove(i);
+                dynamic_paths.remove(i);
+            }
+
+            for path in scan_dynamic_keyboards(&static_paths, &dynamic_paths) {
                 if let Ok(file) = File::open(&path) {
                     let fd = file.as_raw_fd();
                     dynamic_pfds.push(libc::pollfd {
