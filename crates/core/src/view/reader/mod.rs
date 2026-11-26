@@ -2313,7 +2313,7 @@ impl Reader {
             r.font_size = Some(font_size);
         }
 
-        let (width, height) = context.display.dims;
+        let (width, height) = (self.rect.width(), self.rect.height());
         {
             let mut doc = self.doc.lock().unwrap();
 
