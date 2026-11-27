@@ -408,6 +408,7 @@ pub enum ViewId {
     PresetMenu,
     MarginCropperMenu,
     SearchMenu,
+    ReadingStatsMenu,
     SketchMenu,
     RenameDocument,
     RenameDocumentInput,

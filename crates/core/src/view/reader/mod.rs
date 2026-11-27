@@ -15,7 +15,7 @@ use std::fs::OpenOptions;
 use std::time::Instant;
 use std::collections::{VecDeque, BTreeMap};
 use fxhash::{FxHashMap, FxHashSet};
-use chrono::Local;
+use chrono::{Local, NaiveDate};
 use regex::Regex;
 use septem::prelude::*;
 use septem::{Roman, Digit};
@@ -81,22 +81,69 @@ fn content_rect(rect: Rectangle) -> Rectangle {
 
 const MAX_SECONDS_PER_PAGE: u64 = 60;
 
+fn format_duration(seconds: u64) -> String {
+    let minutes = seconds / 60;
+    if minutes < 60 {
+        format!("{} min", minutes)
+    } else {
+        format!("{} h {:02} min", minutes / 60, minutes % 60)
+    }
+}
+
+fn days_label(days: u32) -> String {
+    if days == 1 {
+        "1 day".to_string()
+    } else {
+        format!("{} days", days)
+    }
+}
+
+#[derive(Default, Clone)]
+struct BookStat {
+    seconds: u64,
+    title: String,
+}
+
+struct ReadingStats {
+    today: u64,
+    week: u64,
+    month: u64,
+    all_time: u64,
+    streak: u32,
+    daily_average: u64,
+    best_day: Option<(String, u64)>,
+    books: Vec<(String, u64, f32)>,
+}
+
 pub struct ReadingTimer {
     path: PathBuf,
-    date: String,
-    seconds: u64,
+    books_path: PathBuf,
+    history: BTreeMap<String, u64>,
+    books: BTreeMap<PathBuf, BookStat>,
+    current_book: Option<PathBuf>,
+    current_title: String,
     last_activity: Instant,
     paused: bool,
+    dirty: bool,
 }
 
 impl ReadingTimer {
-    fn new(path: PathBuf) -> ReadingTimer {
+    fn new(path: PathBuf, book: Option<(PathBuf, String)>) -> ReadingTimer {
+        let books_path = path.with_file_name("reading-time-books");
+        let (current_book, current_title) = match book {
+            Some((path, title)) => (Some(path), title),
+            None => (None, String::new()),
+        };
         let mut timer = ReadingTimer {
             path,
-            date: Local::now().format("%Y-%m-%d").to_string(),
-            seconds: 0,
+            books_path,
+            history: BTreeMap::new(),
+            books: BTreeMap::new(),
+            current_book,
+            current_title,
             last_activity: Instant::now(),
             paused: false,
+            dirty: false,
         };
         timer.load();
         timer
@@ -104,31 +151,77 @@ impl ReadingTimer {
 
     fn load(&mut self) {
         if let Ok(text) = std::fs::read_to_string(&self.path) {
-            let mut parts = text.split_whitespace();
-            if let (Some(date), Some(seconds)) = (parts.next(), parts.next()) {
-                if date == self.date {
-                    self.seconds = seconds.parse().unwrap_or(0);
+            for line in text.lines() {
+                let mut parts = line.split_whitespace();
+                if let (Some(date), Some(seconds)) = (parts.next(), parts.next()) {
+                    if let Ok(seconds) = seconds.parse() {
+                        self.history.insert(date.to_string(), seconds);
+                    }
+                }
+            }
+        }
+        if let Ok(text) = std::fs::read_to_string(&self.books_path) {
+            for line in text.lines() {
+                let mut parts = line.splitn(3, '\t');
+                if let Some(seconds) = parts.next().and_then(|s| s.parse().ok()) {
+                    if let Some(path) = parts.next() {
+                        let title = parts.next().unwrap_or("").to_string();
+                        self.books.insert(PathBuf::from(path), BookStat { seconds, title });
+                    }
                 }
             }
         }
     }
 
-    fn save(&self) {
+    fn save(&mut self) {
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(&self.path, format!("{} {}\n", self.date, self.seconds));
+        let mut text = String::new();
+        for (date, seconds) in &self.history {
+            text.push_str(&format!("{} {}\n", date, seconds));
+        }
+        let _ = std::fs::write(&self.path, text);
+        let mut text = String::new();
+        for (path, stat) in &self.books {
+            text.push_str(&format!("{}\t{}\t{}\n", stat.seconds, path.display(), stat.title));
+        }
+        let _ = std::fs::write(&self.books_path, text);
+        self.dirty = false;
+    }
+
+    fn today_key() -> String {
+        Local::now().format("%Y-%m-%d").to_string()
+    }
+
+    fn day_seconds(&self, date: NaiveDate) -> u64 {
+        self.history.get(&date.format("%Y-%m-%d").to_string()).copied().unwrap_or(0)
+    }
+
+    fn today(&self) -> u64 {
+        self.history.get(&Self::today_key()).copied().unwrap_or(0)
     }
 
     fn credit(&mut self, now: Instant) {
-        let date = Local::now().format("%Y-%m-%d").to_string();
-        if date != self.date {
-            self.date = date;
-            self.seconds = 0;
+        if self.current_book.is_none() {
             return;
         }
         let elapsed = now.duration_since(self.last_activity).as_secs();
-        self.seconds += elapsed.min(MAX_SECONDS_PER_PAGE);
+        if elapsed == 0 {
+            return;
+        }
+        let credit = elapsed.min(MAX_SECONDS_PER_PAGE);
+        *self.history.entry(Self::today_key()).or_insert(0) += credit;
+        if let Some(ref book) = self.current_book {
+            let title = self.current_title.clone();
+            let stat = self.books.entry(book.clone())
+                                  .or_insert_with(|| BookStat { seconds: 0, title: title.clone() });
+            stat.seconds += credit;
+            if !title.is_empty() {
+                stat.title = title;
+            }
+        }
+        self.dirty = true;
     }
 
     fn activity(&mut self) {
@@ -140,19 +233,15 @@ impl ReadingTimer {
         let now = Instant::now();
         self.credit(now);
         self.last_activity = now;
-        self.save();
     }
 
     fn tick(&mut self) {
         if self.paused {
             return;
         }
-        let date = Local::now().format("%Y-%m-%d").to_string();
-        if date != self.date {
-            self.date = date;
-            self.seconds = 0;
+        if self.dirty {
+            self.save();
         }
-        self.save();
     }
 
     fn pause(&mut self) {
@@ -170,11 +259,85 @@ impl ReadingTimer {
     }
 
     fn display(&self) -> String {
-        let minutes = self.seconds / 60;
-        if minutes < 60 {
-            format!("Read: {} min", minutes)
-        } else {
-            format!("Read: {} h {:02} min", minutes / 60, minutes % 60)
+        format!("Read: {}", format_duration(self.today()))
+    }
+
+    fn stats(&self) -> ReadingStats {
+        let today_date = Local::now().date_naive();
+
+        let today = self.day_seconds(today_date);
+
+        let mut week = 0;
+        let mut date = today_date;
+        for _ in 0..7 {
+            week += self.day_seconds(date);
+            match date.pred_opt() {
+                Some(previous) => date = previous,
+                None => break,
+            }
+        }
+
+        let month_prefix = today_date.format("%Y-%m").to_string();
+        let month = self.history.iter()
+                                .filter(|(date, _)| date.starts_with(&month_prefix))
+                                .map(|(_, seconds)| *seconds)
+                                .sum();
+
+        let all_time = self.history.values().sum();
+
+        let active_days = self.history.values().filter(|&&s| s > 0).count() as u64;
+        let daily_average = if active_days > 0 { all_time / active_days } else { 0 };
+
+        let best_day = self.history.iter()
+                                   .filter(|(_, seconds)| **seconds > 0)
+                                   .max_by_key(|(_, seconds)| **seconds)
+                                   .map(|(date, seconds)| {
+                                       let label = NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                                                          .map(|d| d.format("%b %e").to_string())
+                                                          .unwrap_or_else(|_| date.clone());
+                                       (label, *seconds)
+                                   });
+
+        let mut streak = 0;
+        let mut date = today_date;
+        if self.day_seconds(date) == 0 {
+            if let Some(previous) = date.pred_opt() {
+                date = previous;
+            }
+        }
+        while self.day_seconds(date) > 0 {
+            streak += 1;
+            match date.pred_opt() {
+                Some(previous) => date = previous,
+                None => break,
+            }
+        }
+
+        let total: u64 = self.books.values().map(|b| b.seconds).sum();
+        let mut books = self.books.iter()
+                                  .filter(|(_, b)| b.seconds > 0)
+                                  .map(|(path, b)| {
+                                      let title = if b.title.is_empty() {
+                                          path.file_stem().and_then(|s| s.to_str())
+                                              .unwrap_or("Unknown").to_string()
+                                      } else {
+                                          b.title.clone()
+                                      };
+                                      let share = if total > 0 { b.seconds as f32 / total as f32 } else { 0.0 };
+                                      (title, b.seconds, share)
+                                  })
+                                  .collect::<Vec<(String, u64, f32)>>();
+        books.sort_by(|a, b| b.1.cmp(&a.1));
+
+        ReadingStats {
+            today,
+            week,
+            month,
+            all_time,
+            streak,
+            daily_average,
+            best_day,
+            books,
         }
     }
 }
@@ -490,6 +653,11 @@ impl Reader {
 
             hub.send(Event::Update(UpdateMode::Partial)).ok();
 
+            let reading_timer = ReadingTimer::new(
+                context.library.home.join(".adds").join("plato").join("reading-time"),
+                Some((info.file.path.clone(), info.title.clone())),
+            );
+
             Some(Reader {
                 id,
                 rect,
@@ -519,7 +687,7 @@ impl Reader {
                 ephemeral: false,
                 reflowable,
                 finished: false,
-                reading_timer: ReadingTimer::new(context.library.home.join(".adds").join("plato").join("reading-time")),
+                reading_timer,
             })
         })
     }
@@ -588,7 +756,7 @@ impl Reader {
             ephemeral: true,
             reflowable: true,
             finished: false,
-            reading_timer: ReadingTimer::new(context.library.home.join(".adds").join("plato").join("reading-time")),
+            reading_timer: ReadingTimer::new(context.library.home.join(".adds").join("plato").join("reading-time"), None),
         }
     }
 
@@ -2332,6 +2500,62 @@ impl Reader {
         }
     }
 
+    fn toggle_reading_stats_menu(&mut self, rect: Rectangle, enable: Option<bool>, rq: &mut RenderQueue, context: &mut Context) {
+        if let Some(index) = locate_by_id(self, ViewId::ReadingStatsMenu) {
+            if let Some(true) = enable {
+                return;
+            }
+
+            rq.add(RenderData::expose(*self.child(index).rect(), UpdateMode::Gui));
+            self.children.remove(index);
+        } else {
+            if let Some(false) = enable {
+                return;
+            }
+
+            let stats = self.reading_timer.stats();
+            let mut entries = vec![EntryKind::Message(format!("Today: {}", format_duration(stats.today)), None),
+                                   EntryKind::Message(format!("Streak: {}", days_label(stats.streak)), None),
+                                   EntryKind::Separator,
+                                   EntryKind::Message(format!("This week: {}", format_duration(stats.week)), None),
+                                   EntryKind::Message(format!("This month: {}", format_duration(stats.month)), None),
+                                   EntryKind::Message(format!("All time: {}", format_duration(stats.all_time)), None),
+                                   EntryKind::Message(format!("Daily average: {}", format_duration(stats.daily_average)), None)];
+
+            if let Some((label, seconds)) = &stats.best_day {
+                entries.push(EntryKind::Message(format!("Best day: {} · {}", label, format_duration(*seconds)), None));
+            }
+
+            if !stats.books.is_empty() {
+                entries.push(EntryKind::Separator);
+                entries.push(EntryKind::Message("By book".to_string(), None));
+
+                let take = 5.min(stats.books.len());
+                for (title, seconds, share) in stats.books.iter().take(take) {
+                    entries.push(EntryKind::Message(format!("{} — {} · {:.0}%", title, format_duration(*seconds), share * 100.0), None));
+                }
+
+                if stats.books.len() > take {
+                    let rest = stats.books.iter()
+                                          .skip(take)
+                                          .map(|(title, seconds, share)| EntryKind::Message(format!("{} — {} · {:.0}%", title, format_duration(*seconds), share * 100.0), None))
+                                          .collect::<Vec<EntryKind>>();
+                    entries.push(EntryKind::SubMenu("More books".to_string(), rest));
+                }
+            }
+
+            if self.pages_count > 0 {
+                let progress = ((self.current_page + 1) as f32 / self.pages_count as f32 * 100.0).clamp(0.0, 100.0);
+                entries.push(EntryKind::Separator);
+                entries.push(EntryKind::Message(format!("This book: {:.0}% read", progress), None));
+            }
+
+            let stats_menu = Menu::new(rect, ViewId::ReadingStatsMenu, MenuKind::DropDown, entries, context);
+            rq.add(RenderData::new(stats_menu.id(), *stats_menu.rect(), UpdateMode::Gui));
+            self.children.push(Box::new(stats_menu) as Box<dyn View>);
+        }
+    }
+
     fn set_font_size(&mut self, font_size: f32, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
         if Arc::strong_count(&self.doc) > 1 {
             return;
@@ -3705,6 +3929,10 @@ impl View for Reader {
                 self.toggle_search_menu(rect, None, rq, context);
                 true
             },
+            Event::ToggleNear(ViewId::ReadingStatsMenu, rect) => {
+                self.toggle_reading_stats_menu(rect, None, rq, context);
+                true
+            },
             Event::ToggleNear(ViewId::FontFamilyMenu, rect) => {
                 self.toggle_font_family_menu(rect, None, rq, context);
                 true
@@ -3739,6 +3967,10 @@ impl View for Reader {
             },
             Event::Close(ViewId::MainMenu) => {
                 toggle_main_menu(self, Rectangle::default(), Some(false), rq, context);
+                true
+            },
+            Event::Close(ViewId::ReadingStatsMenu) => {
+                self.toggle_reading_stats_menu(Rectangle::default(), Some(false), rq, context);
                 true
             },
             Event::Close(ViewId::SearchBar) => {

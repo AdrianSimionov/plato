@@ -1,5 +1,5 @@
 use crate::framebuffer::{Framebuffer, UpdateMode};
-use crate::view::{View, Event, Hub, Bus, Id, ID_FEEDER, RenderQueue, RenderData};
+use crate::view::{View, Event, Hub, Bus, Id, ID_FEEDER, RenderQueue, RenderData, ViewId};
 use crate::view::icon::Icon;
 use crate::view::filler::Filler;
 use crate::view::page_label::PageLabel;
@@ -63,7 +63,8 @@ impl BottomBar {
 
         let time_rect = rect![pt!(rect.min.x + side + third, rect.min.y),
                               pt!(rect.min.x + side + 2 * third, rect.max.y)];
-        let time_label = Label::new(time_rect, String::new(), Align::Center);
+        let time_label = Label::new(time_rect, String::new(), Align::Center)
+                             .event(Some(Event::ToggleNear(ViewId::ReadingStatsMenu, time_rect)));
         children.push(Box::new(time_label) as Box<dyn View>);
 
         let page_label = PageLabel::new(rect![pt!(rect.max.x - side - third, rect.min.y),
