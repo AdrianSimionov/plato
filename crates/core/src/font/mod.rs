@@ -44,6 +44,18 @@ pub const SPECIAL_STYLE: Style = Style {
     size: FONT_SIZES[1],
 };
 
+pub const STATS_STYLE: Style = Style {
+    family: Family::SansSerif,
+    variant: Variant::REGULAR,
+    size: FONT_SIZES[1] + FONT_SIZES[1] / 8,
+};
+
+pub const STATS_HEADER_STYLE: Style = Style {
+    family: Family::SansSerif,
+    variant: Variant::ITALIC,
+    size: FONT_SIZES[1] + FONT_SIZES[1] / 8,
+};
+
 pub const KBD_CHAR: Style = Style {
     family: Family::Keyboard,
     variant: Variant::REGULAR,

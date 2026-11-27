@@ -81,7 +81,7 @@ fn content_rect(rect: Rectangle) -> Rectangle {
     ]
 }
 
-const MAX_SECONDS_PER_PAGE: u64 = 60;
+const MAX_SECONDS_PER_PAGE: u64 = 90;
 const STREAK_MIN_SECONDS: u64 = 60 * 60;
 
 fn format_duration(seconds: u64) -> String {
@@ -2607,7 +2607,7 @@ impl Reader {
             if stats.days.is_empty() {
                 left.push(StatsLine::Item("No history yet".to_string()));
             } else {
-                for (label, seconds) in stats.days.iter().take(8) {
+                for (label, seconds) in stats.days.iter() {
                     left.push(StatsLine::Item(format!("{}: {}", label, format_duration(*seconds))));
                 }
             }
@@ -2682,7 +2682,7 @@ impl Reader {
             if authors.is_empty() {
                 right.push(StatsLine::Item("No reading recorded yet".to_string()));
             } else {
-                for (author, seconds, share) in authors.iter().take(5) {
+                for (author, seconds, share) in authors.iter().take(6) {
                     right.push(StatsLine::Item(format!("{} — {} · {:.0}%", author, format_duration(*seconds), share * 100.0)));
                 }
             }

@@ -1,5 +1,5 @@
 use crate::device::CURRENT_DEVICE;
-use crate::font::{Fonts, font_from_style, NORMAL_STYLE, SPECIAL_STYLE};
+use crate::font::{Fonts, font_from_style, STATS_STYLE, STATS_HEADER_STYLE};
 use crate::framebuffer::Framebuffer;
 use crate::geom::{Rectangle, CornerSpec, BorderSpec};
 use crate::color::{BLACK, WHITE, TEXT_NORMAL, SEPARATOR_STRONG};
@@ -50,12 +50,12 @@ impl StatsPanel {
                     fb.draw_rectangle(&rect![x, sep_y, x + width, sep_y + 1], SEPARATOR_STRONG);
                 },
                 StatsLine::Header(text) => {
-                    let font = font_from_style(fonts, &SPECIAL_STYLE, dpi);
+                    let font = font_from_style(fonts, &STATS_HEADER_STYLE, dpi);
                     let plan = font.plan(text, Some(width), None);
                     font.render(fb, TEXT_NORMAL[1], &plan, pt!(x, y + baseline_offset));
                 },
                 StatsLine::Item(text) => {
-                    let font = font_from_style(fonts, &NORMAL_STYLE, dpi);
+                    let font = font_from_style(fonts, &STATS_STYLE, dpi);
                     let plan = font.plan(text, Some(width), None);
                     font.render(fb, TEXT_NORMAL[1], &plan, pt!(x, y + baseline_offset));
                 },
@@ -64,7 +64,7 @@ impl StatsPanel {
         }
 
         if truncated {
-            let font = font_from_style(fonts, &NORMAL_STYLE, dpi);
+            let font = font_from_style(fonts, &STATS_STYLE, dpi);
             let plan = font.plan("…", Some(width), None);
             font.render(fb, TEXT_NORMAL[1], &plan, pt!(x, y + baseline_offset));
         }
@@ -95,8 +95,13 @@ impl View for StatsPanel {
                                                             color: BLACK },
                                               &WHITE);
 
+        let border_bottom = self.rect.max.y - border_thickness as i32;
+        fb.draw_rectangle(&rect![self.rect.min.x, border_bottom,
+                                 self.rect.max.x, self.rect.max.y],
+                          WHITE);
+
         let (ascender, descender, line_height, em) = {
-            let font = font_from_style(fonts, &NORMAL_STYLE, dpi);
+            let font = font_from_style(fonts, &STATS_STYLE, dpi);
             (font.ascender(), font.descender(), font.line_height(), font.em() as i32)
         };
 

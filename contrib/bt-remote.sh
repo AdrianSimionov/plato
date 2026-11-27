@@ -171,4 +171,33 @@ if [ "$WIFI_POWERED" = 1 ] && ! pidof wpa_supplicant >/dev/null 2>&1; then
   log "released Wi-Fi function"
 fi
 
+# Keep the remote connected while Plato is running so the first button press
+# after an idle period isn't delayed by a reconnect. Best effort: stop once
+# Plato exits or after a few minutes if the remote is off or out of range.
+(
+  failures=0
+  while [ "$failures" -lt 30 ]; do
+    sleep 15
+    pidof plato >/dev/null 2>&1 || break
+    devpath=$(find_remote)
+    if [ -z "$devpath" ]; then
+      failures=$((failures + 1))
+      continue
+    fi
+    if connected "$devpath"; then
+      failures=0
+      continue
+    fi
+    dbus-send --system --print-reply --dest="$DBUS" "$devpath" \
+      org.bluez.Device1.Connect >/dev/null 2>&1
+    if connected "$devpath"; then
+      log "keep-alive reconnected remote"
+      failures=0
+    else
+      failures=$((failures + 1))
+    fi
+  done
+  log "keep-alive stopped"
+) </dev/null >/dev/null 2>&1 &
+
 log "done"
