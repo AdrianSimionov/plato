@@ -95,9 +95,9 @@ impl View for StatsPanel {
                                                             color: BLACK },
                                               &WHITE);
 
-        let border_bottom = self.rect.max.y - border_thickness as i32;
-        fb.draw_rectangle(&rect![self.rect.min.x, border_bottom,
-                                 self.rect.max.x, self.rect.max.y],
+        let bt = border_thickness as i32;
+        fb.draw_rectangle(&rect![self.rect.min.x + bt, self.rect.max.y - bt,
+                                 self.rect.max.x - bt, self.rect.max.y],
                           WHITE);
 
         let (ascender, descender, line_height, em) = {

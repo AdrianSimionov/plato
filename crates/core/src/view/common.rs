@@ -98,8 +98,6 @@ pub fn toggle_main_menu(view: &mut dyn View, rect: Rectangle, enable: Option<boo
                                EntryKind::CheckBox("Invert Colors".to_string(),
                                                     EntryId::ToggleInverted,
                                                     context.fb.inverted()),
-                               EntryKind::Command("Disable Touchscreen".to_string(),
-                                                  EntryId::DisableTouchscreen),
                                EntryKind::Command("Font & Layout".to_string(),
                                                   EntryId::ToggleToolBar),
                                EntryKind::CheckBox("Enable WiFi".to_string(),

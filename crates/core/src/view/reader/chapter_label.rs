@@ -27,18 +27,9 @@ impl ChapterLabel {
     }
 
     pub fn update(&mut self, title: String, progress: f32, rq: &mut RenderQueue) {
-        let mut render = false;
-        if self.title != title {
-            self.title = title;
-            render = true;
-        }
-        if self.progress != progress {
-            self.progress = progress;
-            render = true;
-        }
-        if render {
-            rq.add(RenderData::new(self.id, self.rect, UpdateMode::Gui));
-        }
+        self.title = title;
+        self.progress = progress;
+        rq.add(RenderData::new(self.id, self.rect, UpdateMode::Gui));
     }
 }
 

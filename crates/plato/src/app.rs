@@ -564,12 +564,14 @@ pub fn run() -> Result<(), Error> {
             Event::PrepareSuspend => {
                 tasks.retain(|task| task.id != TaskId::PrepareSuspend);
                 wait_for_all(&mut updating, &mut context);
+                if context.settings.frontlight {
+                    context.settings.frontlight_levels = context.frontlight.levels();
+                }
                 let path = Path::new(SETTINGS_PATH);
                 save_toml(&context.settings, path).map_err(|e| eprintln!("Can't save settings: {:#}.", e)).ok();
                 context.library.flush();
 
                 if context.settings.frontlight {
-                    context.settings.frontlight_levels = context.frontlight.levels();
                     context.frontlight.set_intensity(0.0);
                     context.frontlight.set_warmth(0.0);
                 }
@@ -647,13 +649,15 @@ pub fn run() -> Result<(), Error> {
                     }
                     view = item.view;
                 }
+                if context.settings.frontlight {
+                    context.settings.frontlight_levels = context.frontlight.levels();
+                }
                 let path = Path::new(SETTINGS_PATH);
                 save_toml(&context.settings, path)
                          .map_err(|e| eprintln!("Can't save settings: {:#}.", e)).ok();
                 context.library.flush();
 
                 if context.settings.frontlight {
-                    context.settings.frontlight_levels = context.frontlight.levels();
                     context.frontlight.set_intensity(0.0);
                     context.frontlight.set_warmth(0.0);
                 }

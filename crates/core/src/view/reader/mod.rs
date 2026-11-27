@@ -1284,7 +1284,8 @@ impl Reader {
             let rtoc = self.toc().or_else(|| doc.toc());
             let chapter = rtoc.as_ref().and_then(|toc| doc.chapter(current_page, toc));
             let title = chapter.map(|(c, _)| c.title.clone())
-                               .unwrap_or_default();
+                               .filter(|title| !title.is_empty())
+                               .unwrap_or_else(|| self.info.title());
             let progress = chapter.map(|(_, p)| p)
                                   .unwrap_or_default();
             let bottom_bar = self.children[index].as_mut().downcast_mut::<BottomBar>().unwrap();
@@ -1855,12 +1856,17 @@ impl Reader {
             let mut doc = self.doc.lock().unwrap();
             let mut index = 0;
 
+            let mut title = self.info.title();
+            if !self.info.author.is_empty() {
+                title = format!("{} · by · {}", title, self.info.author);
+            }
+
             let top_bar = TopBar::new(rect![self.rect.min.x,
                                             self.rect.min.y,
                                             self.rect.max.x,
                                             self.rect.min.y + small_height - small_thickness],
                                       Event::Back,
-                                      self.info.title(),
+                                      title,
                                       context);
 
             self.children.insert(index, Box::new(top_bar) as Box<dyn View>);
@@ -2227,9 +2233,6 @@ impl Reader {
                                              EntryId::ToggleDithered,
                                              context.fb.dithered()));
 
-            entries.push(EntryKind::Command("Disable Touchscreen".to_string(),
-                                            EntryId::DisableTouchscreen));
-
             entries.push(EntryKind::Command("Connect Bluetooth Remote".to_string(),
                                             EntryId::ConnectBluetoothRemote));
 
@@ -2292,12 +2295,13 @@ impl Reader {
                                 .unwrap_or(context.settings.reader.font_size);
             let min_font_size = context.settings.reader.font_size / 2.0;
             let max_font_size = 3.0 * context.settings.reader.font_size / 2.0;
-            let entries = (0..=20).filter_map(|v| {
-                let fs = font_size - 1.0 + v as f32 / 10.0;
+            let base = (font_size * 2.0).round() / 2.0;
+            let entries = (0..=10).filter_map(|v| {
+                let fs = base - 2.5 + v as f32 * 0.5;
                 if fs >= min_font_size && fs <= max_font_size {
                     Some(EntryKind::RadioButton(format!("{:.1}", fs),
-                                                EntryId::SetFontSize(v),
-                                                (fs - font_size).abs() < 0.05))
+                                                EntryId::SetFontSize((fs * 10.0).round() as i32),
+                                                (fs - font_size).abs() < 0.25))
                 } else {
                     None
                 }
@@ -4452,10 +4456,7 @@ impl View for Reader {
                 true
             },
             Event::Select(EntryId::SetFontSize(v)) => {
-                let font_size = self.info.reader.as_ref()
-                                    .and_then(|r| r.font_size)
-                                    .unwrap_or(context.settings.reader.font_size);
-                let font_size = font_size - 1.0 + v as f32 / 10.0;
+                let font_size = v as f32 / 10.0;
                 self.set_font_size(font_size, hub, rq, context);
                 true
             },

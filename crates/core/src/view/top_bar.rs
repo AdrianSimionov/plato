@@ -113,6 +113,9 @@ impl TopBar {
         self.update_frontlight_icon(rq, context);
         self.update_clock_label(rq);
         self.update_battery_widget(rq, context);
+
+        let title_label = self.children[1].as_mut().downcast_mut::<Label>().unwrap();
+        rq.add(RenderData::new(title_label.id(), *title_label.rect(), UpdateMode::Gui));
     }
 }
 

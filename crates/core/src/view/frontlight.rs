@@ -12,10 +12,13 @@ use super::presets_list::PresetsList;
 use super::common::shift;
 use crate::frontlight::LightLevels;
 use crate::gesture::GestureEvent;
-use crate::settings::{LightPreset, guess_frontlight};
+use crate::input::FingerStatus;
+use crate::helpers::save_toml;
+use crate::settings::{LightPreset, guess_frontlight, SETTINGS_PATH};
 use crate::color::{BLACK, WHITE};
 use crate::unit::scale_by_dpi;
 use crate::context::Context;
+use std::path::Path;
 
 const LABEL_SAVE: &str = "Save";
 const LABEL_GUESS: &str = "Guess";
@@ -112,6 +115,7 @@ impl FrontlightWindow {
                     levels.warmth
                 };
 
+                let step = if *slider_id == SliderId::LightWarmth { 10.0 } else { 5.0 };
                 let slider = Slider::new(rect![rect.min.x + max_label_width + 3 * padding,
                                                min_y,
                                                rect.max.x - padding,
@@ -119,7 +123,9 @@ impl FrontlightWindow {
                                          *slider_id,
                                          value,
                                          0.0,
-                                         100.0);
+                                         100.0)
+                                     .step(step)
+                                     .ticks(true);
                 children.push(Box::new(slider) as Box<dyn View>);
             }
 
@@ -133,7 +139,9 @@ impl FrontlightWindow {
                                          SliderId::LightIntensity,
                                          levels.intensity,
                                          0.0,
-                                         100.0);
+                                         100.0)
+                                     .step(5.0)
+                                     .ticks(true);
                 children.push(Box::new(slider) as Box<dyn View>);
         }
 
@@ -206,10 +214,21 @@ impl FrontlightWindow {
         }
     }
 
+    fn persist_levels(context: &mut Context, status: FingerStatus) {
+        context.settings.frontlight_levels = context.frontlight.levels();
+        if matches!(status, FingerStatus::Up) {
+            save_toml(&context.settings, Path::new(SETTINGS_PATH))
+                .map_err(|e| eprintln!("Can't save settings: {:#}.", e)).ok();
+        }
+    }
+
     fn set_frontlight_levels(&mut self, frontlight_levels: LightLevels, rq: &mut RenderQueue, context: &mut Context) {
         let LightLevels { intensity, warmth } = frontlight_levels;
         context.frontlight.set_intensity(intensity);
         context.frontlight.set_warmth(warmth);
+        context.settings.frontlight_levels = context.frontlight.levels();
+        save_toml(&context.settings, Path::new(SETTINGS_PATH))
+            .map_err(|e| eprintln!("Can't save settings: {:#}.", e)).ok();
         if CURRENT_DEVICE.has_natural_light() {
             if let Some(slider_intensity) = self.child_mut(3).downcast_mut::<Slider>() {
                 slider_intensity.update(intensity, rq);
@@ -233,12 +252,14 @@ impl FrontlightWindow {
 impl View for FrontlightWindow {
     fn handle_event(&mut self, evt: &Event, hub: &Hub, _bus: &mut Bus, rq: &mut RenderQueue, context: &mut Context) -> bool {
         match *evt {
-            Event::Slider(SliderId::LightIntensity, value, _) => {
+            Event::Slider(SliderId::LightIntensity, value, status) => {
                 context.frontlight.set_intensity(value);
+                Self::persist_levels(context, status);
                 true
             },
-            Event::Slider(SliderId::LightWarmth, value, _) => {
+            Event::Slider(SliderId::LightWarmth, value, status) => {
                 context.frontlight.set_warmth(value);
+                Self::persist_levels(context, status);
                 true
             },
             Event::Gesture(GestureEvent::Tap(center)) if !self.rect.includes(center) => {

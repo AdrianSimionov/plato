@@ -101,7 +101,8 @@ impl ToolBar {
                                      SliderId::FontSize,
                                      font_size,
                                      reader_settings.min_font_size,
-                                     reader_settings.max_font_size);
+                                     reader_settings.max_font_size)
+                             .step(0.5);
             children.push(Box::new(slider) as Box<dyn View>);
         } else {
             let remaining_width = rect.width() as i32 - 2 * side;

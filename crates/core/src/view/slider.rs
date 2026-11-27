@@ -21,6 +21,8 @@ pub struct Slider {
     max_value: f32,
     active: bool,
     last_x: i32,
+    step: f32,
+    ticks: bool,
 }
 
 impl Slider {
@@ -35,7 +37,19 @@ impl Slider {
             max_value,
             active: false,
             last_x: -1,
+            step: 0.0,
+            ticks: false,
         }
+    }
+
+    pub fn step(mut self, step: f32) -> Slider {
+        self.step = step;
+        self
+    }
+
+    pub fn ticks(mut self, ticks: bool) -> Slider {
+        self.ticks = ticks;
+        self
     }
 
     pub fn update_value(&mut self, x_hit: i32) {
@@ -48,9 +62,19 @@ impl Slider {
                         (self.rect.width() as i32 - button_diameter) as f32)
                        .clamp(0.0, 1.0);
         self.value = self.min_value + progress * (self.max_value - self.min_value);
+        if self.step > 0.0 {
+            self.value = ((self.value / self.step).round() * self.step)
+                             .clamp(self.min_value, self.max_value);
+        }
     }
 
     pub fn update(&mut self, value: f32, rq: &mut RenderQueue) {
+        let value = if self.step > 0.0 {
+            ((value / self.step).round() * self.step)
+                .clamp(self.min_value, self.max_value)
+        } else {
+            value
+        };
         if (self.value - value).abs() >= f32::EPSILON {
             self.value = value;
             rq.add(RenderData::new(self.id, self.rect, UpdateMode::Gui));
@@ -119,6 +143,21 @@ impl View for Slider {
                                                             color: BLACK },
                                               &|x, _| if x < x_offset { PROGRESS_FULL }
                                                       else { PROGRESS_EMPTY });
+
+        if self.ticks && self.step > 0.0 && self.max_value > self.min_value {
+            let center_y = self.rect.center().y;
+            let tick_half = (progress_height / 2).max(1) + 2;
+            let track_width = self.rect.width() as f32 - button_diameter as f32;
+            let mut value = self.min_value;
+            while value <= self.max_value + 0.001 {
+                let progress = (value - self.min_value) / (self.max_value - self.min_value);
+                let x = self.rect.min.x + small_radius + (track_width * progress) as i32;
+                fb.draw_rectangle(&rect![x, center_y - tick_half,
+                                         x + 1, center_y + tick_half + 1],
+                                  BLACK);
+                value += self.step;
+            }
+        }
 
         let (small_padding, big_padding) = halves(self.rect.height() as i32 - button_diameter);
         let rect = rect![x_offset - small_radius, self.rect.min.y + small_padding,
