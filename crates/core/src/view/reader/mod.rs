@@ -79,11 +79,13 @@ fn content_rect(rect: Rectangle) -> Rectangle {
     ]
 }
 
+const MAX_SECONDS_PER_PAGE: u64 = 60;
+
 pub struct ReadingTimer {
     path: PathBuf,
     date: String,
     seconds: u64,
-    last: Instant,
+    last_activity: Instant,
     paused: bool,
 }
 
@@ -93,7 +95,7 @@ impl ReadingTimer {
             path,
             date: Local::now().format("%Y-%m-%d").to_string(),
             seconds: 0,
-            last: Instant::now(),
+            last_activity: Instant::now(),
             paused: false,
         };
         timer.load();
@@ -118,32 +120,53 @@ impl ReadingTimer {
         let _ = std::fs::write(&self.path, format!("{} {}\n", self.date, self.seconds));
     }
 
-    fn tick(&mut self) {
-        if self.paused {
-            self.paused = false;
-            self.last = Instant::now();
-            return;
-        }
+    fn credit(&mut self, now: Instant) {
         let date = Local::now().format("%Y-%m-%d").to_string();
-        let elapsed = self.last.elapsed().as_secs();
         if date != self.date {
             self.date = date;
             self.seconds = 0;
-        } else {
-            self.seconds += elapsed;
+            return;
         }
-        self.last = Instant::now();
+        let elapsed = now.duration_since(self.last_activity).as_secs();
+        self.seconds += elapsed.min(MAX_SECONDS_PER_PAGE);
+    }
+
+    fn activity(&mut self) {
+        if self.paused {
+            self.paused = false;
+            self.last_activity = Instant::now();
+            return;
+        }
+        let now = Instant::now();
+        self.credit(now);
+        self.last_activity = now;
+        self.save();
+    }
+
+    fn tick(&mut self) {
+        if self.paused {
+            return;
+        }
+        let date = Local::now().format("%Y-%m-%d").to_string();
+        if date != self.date {
+            self.date = date;
+            self.seconds = 0;
+        }
         self.save();
     }
 
     fn pause(&mut self) {
-        self.tick();
-        self.paused = true;
+        if !self.paused {
+            let now = Instant::now();
+            self.credit(now);
+            self.paused = true;
+            self.save();
+        }
     }
 
     fn resume(&mut self) {
         self.paused = false;
-        self.last = Instant::now();
+        self.last_activity = Instant::now();
     }
 
     fn display(&self) -> String {
@@ -158,7 +181,11 @@ impl ReadingTimer {
 
 impl Drop for ReadingTimer {
     fn drop(&mut self) {
-        self.tick();
+        if !self.paused {
+            let now = Instant::now();
+            self.credit(now);
+            self.save();
+        }
     }
 }
 
@@ -1146,6 +1173,7 @@ impl Reader {
     }
 
     fn update(&mut self, update_mode: Option<UpdateMode>, hub: &Hub, rq: &mut RenderQueue, context: &Context) {
+        self.reading_timer.activity();
         self.page_turns += 1;
         let update_mode = update_mode.unwrap_or_else(|| {
             let pair = context.settings.reader.refresh_rate.by_kind
