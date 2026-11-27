@@ -37,7 +37,7 @@ impl StatsPanel {
     }
 
     fn draw_column(&self, fb: &mut dyn Framebuffer, fonts: &mut Fonts, lines: &[StatsLine],
-                   x: i32, width: i32, top: i32, line_height: i32, x_height: i32, max_lines: usize) {
+                   x: i32, width: i32, top: i32, row_height: i32, baseline_offset: i32, max_lines: usize) {
         let dpi = CURRENT_DEVICE.dpi;
         let truncated = lines.len() > max_lines && max_lines > 0;
         let visible = if truncated { max_lines - 1 } else { lines.len() };
@@ -46,30 +46,27 @@ impl StatsPanel {
         for line in lines.iter().take(visible) {
             match line {
                 StatsLine::Separator => {
-                    let sep_y = y + line_height / 2;
+                    let sep_y = y + row_height / 2;
                     fb.draw_rectangle(&rect![x, sep_y, x + width, sep_y + 1], SEPARATOR_STRONG);
                 },
                 StatsLine::Header(text) => {
                     let font = font_from_style(fonts, &SPECIAL_STYLE, dpi);
                     let plan = font.plan(text, Some(width), None);
-                    let baseline = y + (line_height + x_height) / 2;
-                    font.render(fb, TEXT_NORMAL[1], &plan, pt!(x, baseline));
+                    font.render(fb, TEXT_NORMAL[1], &plan, pt!(x, y + baseline_offset));
                 },
                 StatsLine::Item(text) => {
                     let font = font_from_style(fonts, &NORMAL_STYLE, dpi);
                     let plan = font.plan(text, Some(width), None);
-                    let baseline = y + (line_height + x_height) / 2;
-                    font.render(fb, TEXT_NORMAL[1], &plan, pt!(x, baseline));
+                    font.render(fb, TEXT_NORMAL[1], &plan, pt!(x, y + baseline_offset));
                 },
             }
-            y += line_height;
+            y += row_height;
         }
 
         if truncated {
             let font = font_from_style(fonts, &NORMAL_STYLE, dpi);
             let plan = font.plan("…", Some(width), None);
-            let baseline = y + (line_height + x_height) / 2;
-            font.render(fb, TEXT_NORMAL[1], &plan, pt!(x, baseline));
+            font.render(fb, TEXT_NORMAL[1], &plan, pt!(x, y + baseline_offset));
         }
     }
 }
@@ -93,28 +90,30 @@ impl View for StatsPanel {
         let border_thickness = scale_by_dpi(THICKNESS_LARGE, dpi) as u16;
 
         fb.draw_rounded_rectangle_with_border(&self.rect,
-                                              &CornerSpec::Uniform(border_radius),
+                                              &CornerSpec::North(border_radius),
                                               &BorderSpec { thickness: border_thickness,
                                                             color: BLACK },
                                               &WHITE);
 
-        let (x_height, em) = {
+        let (ascender, descender, line_height, em) = {
             let font = font_from_style(fonts, &NORMAL_STYLE, dpi);
-            (font.x_heights.0 as i32, font.em() as i32)
+            (font.ascender(), font.descender(), font.line_height(), font.em() as i32)
         };
 
         let padding = em;
-        let column_gap = em;
-        let line_height = x_height + em / 3;
+        let column_gap = em + em / 2;
+        let glyph_height = ascender - descender;
+        let row_height = line_height;
+        let baseline_offset = (row_height - glyph_height) / 2 + ascender;
         let column_width = (self.rect.width() as i32 - 2 * padding - column_gap) / 2;
         let top = self.rect.min.y + padding;
-        let max_lines = ((self.rect.height() as i32 - 2 * padding) / line_height).max(1) as usize;
+        let max_lines = ((self.rect.height() as i32 - 2 * padding) / row_height).max(1) as usize;
 
         let left_x = self.rect.min.x + padding;
         let right_x = left_x + column_width + column_gap;
 
-        self.draw_column(fb, fonts, &self.left, left_x, column_width, top, line_height, x_height, max_lines);
-        self.draw_column(fb, fonts, &self.right, right_x, column_width, top, line_height, x_height, max_lines);
+        self.draw_column(fb, fonts, &self.left, left_x, column_width, top, row_height, baseline_offset, max_lines);
+        self.draw_column(fb, fonts, &self.right, right_x, column_width, top, row_height, baseline_offset, max_lines);
     }
 
     fn is_background(&self) -> bool {

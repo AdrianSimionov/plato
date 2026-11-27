@@ -125,6 +125,7 @@ struct ReadingStats {
     best_day: Option<(String, u64)>,
     books: Vec<BookEntry>,
     current_book_seconds: u64,
+    days: Vec<(String, u64)>,
 }
 
 pub struct ReadingTimer {
@@ -356,6 +357,19 @@ impl ReadingTimer {
                                                     .map(|b| b.seconds)
                                                     .unwrap_or(0);
 
+        let today_key = Self::today_key();
+        let days = self.history.iter()
+                               .rev()
+                               .filter(|(date, seconds)| **seconds > 0 && date.as_str() != today_key.as_str())
+                               .take(10)
+                               .map(|(date, seconds)| {
+                                   let label = NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                                                      .map(|d| d.format("%a, %b %e").to_string())
+                                                      .unwrap_or_else(|_| date.clone());
+                                   (label, *seconds)
+                               })
+                               .collect::<Vec<(String, u64)>>();
+
         ReadingStats {
             today,
             week,
@@ -366,6 +380,7 @@ impl ReadingTimer {
             best_day,
             books,
             current_book_seconds,
+            days,
         }
     }
 }
@@ -2528,7 +2543,7 @@ impl Reader {
         }
     }
 
-    fn toggle_reading_stats_menu(&mut self, _rect: Rectangle, enable: Option<bool>, rq: &mut RenderQueue, context: &mut Context) {
+    fn toggle_reading_stats_menu(&mut self, rect: Rectangle, enable: Option<bool>, rq: &mut RenderQueue, context: &mut Context) {
         if let Some(index) = locate_by_id(self, ViewId::ReadingStatsMenu) {
             if let Some(true) = enable {
                 return;
@@ -2586,6 +2601,16 @@ impl Reader {
                 left.push(StatsLine::Item(format!("Progress: {:.0}%", progress)));
             }
             left.push(StatsLine::Item(format!("Time: {}", format_duration(stats.current_book_seconds))));
+
+            left.push(StatsLine::Separator);
+            left.push(StatsLine::Header("Previous days".to_string()));
+            if stats.days.is_empty() {
+                left.push(StatsLine::Item("No history yet".to_string()));
+            } else {
+                for (label, seconds) in stats.days.iter().take(8) {
+                    left.push(StatsLine::Item(format!("{}: {}", label, format_duration(*seconds))));
+                }
+            }
 
             let mut in_progress = Vec::new();
             for info in context.library.db.values() {
@@ -2692,7 +2717,7 @@ impl Reader {
             if finished.is_empty() {
                 right.push(StatsLine::Item("None yet".to_string()));
             } else {
-                for (title, seconds) in finished.iter().take(5) {
+                for (title, seconds) in finished.iter().take(4) {
                     if *seconds > 0 {
                         right.push(StatsLine::Item(format!("• {} — {}", title, format_duration(*seconds))));
                     } else {
@@ -2703,9 +2728,12 @@ impl Reader {
 
             let (width, height) = context.display.dims;
             let panel_width = (width as f32 * 0.75) as i32;
-            let panel_height = (height as f32 * 0.62) as i32;
-            let x_min = (width as i32 - panel_width) / 2;
-            let y_min = (height as i32 - panel_height) / 2;
+            let panel_height = (height as f32 * 0.68) as i32;
+            let margin = scale_by_dpi(THICKNESS_MEDIUM, CURRENT_DEVICE.dpi) as i32;
+            let x_min = (rect.center().x - panel_width / 2)
+                            .clamp(margin, width as i32 - panel_width - margin);
+            let y_max = rect.min.y;
+            let y_min = (y_max - panel_height).max(margin);
             let panel_rect = rect![x_min, y_min, x_min + panel_width, y_min + panel_height];
 
             let panel = StatsPanel::new(panel_rect, left, right);
