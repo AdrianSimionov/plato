@@ -108,6 +108,13 @@ struct BookStat {
     author: String,
 }
 
+struct BookEntry {
+    path: PathBuf,
+    title: String,
+    author: String,
+    seconds: u64,
+}
+
 struct ReadingStats {
     today: u64,
     week: u64,
@@ -116,8 +123,7 @@ struct ReadingStats {
     streak: u32,
     daily_average: u64,
     best_day: Option<(String, u64)>,
-    books: Vec<(String, u64, f32)>,
-    authors: Vec<(String, u64, f32)>,
+    books: Vec<BookEntry>,
     current_book_seconds: u64,
 }
 
@@ -326,7 +332,6 @@ impl ReadingTimer {
             }
         }
 
-        let total: u64 = self.books.values().map(|b| b.seconds).sum();
         let mut books = self.books.iter()
                                   .filter(|(_, b)| b.seconds > 0)
                                   .map(|(path, b)| {
@@ -336,31 +341,15 @@ impl ReadingTimer {
                                       } else {
                                           b.title.clone()
                                       };
-                                      let share = if total > 0 { b.seconds as f32 / total as f32 } else { 0.0 };
-                                      (title, b.seconds, share)
+                                      BookEntry {
+                                          path: path.clone(),
+                                          title,
+                                          author: b.author.clone(),
+                                          seconds: b.seconds,
+                                      }
                                   })
-                                  .collect::<Vec<(String, u64, f32)>>();
-        books.sort_by(|a, b| b.1.cmp(&a.1));
-
-        let mut author_totals: BTreeMap<String, u64> = BTreeMap::new();
-        for b in self.books.values() {
-            if b.seconds == 0 {
-                continue;
-            }
-            let author = if b.author.is_empty() {
-                "Unknown author".to_string()
-            } else {
-                b.author.clone()
-            };
-            *author_totals.entry(author).or_insert(0) += b.seconds;
-        }
-        let mut authors = author_totals.into_iter()
-                                       .map(|(author, seconds)| {
-                                           let share = if total > 0 { seconds as f32 / total as f32 } else { 0.0 };
-                                           (author, seconds, share)
-                                       })
-                                       .collect::<Vec<(String, u64, f32)>>();
-        authors.sort_by(|a, b| b.1.cmp(&a.1));
+                                  .collect::<Vec<BookEntry>>();
+        books.sort_by(|a, b| b.seconds.cmp(&a.seconds));
 
         let current_book_seconds = self.current_book.as_ref()
                                                     .and_then(|path| self.books.get(path))
@@ -376,7 +365,6 @@ impl ReadingTimer {
             daily_average,
             best_day,
             books,
-            authors,
             current_book_seconds,
         }
     }
@@ -2555,6 +2543,29 @@ impl Reader {
 
             let stats = self.reading_timer.stats();
 
+            let mut library: FxHashMap<PathBuf, &Info> = FxHashMap::default();
+            for info in context.library.db.values() {
+                library.insert(info.file.path.clone(), info);
+            }
+
+            let resolve = |entry: &BookEntry| -> (String, String) {
+                let mut title = entry.title.clone();
+                let mut author = entry.author.clone();
+                if let Some(info) = library.get(&entry.path) {
+                    if title.is_empty() {
+                        title = info.title();
+                    }
+                    if author.is_empty() {
+                        author = info.author.clone();
+                    }
+                }
+                if title.is_empty() {
+                    title = entry.path.file_stem().and_then(|s| s.to_str())
+                                  .unwrap_or("Unknown").to_string();
+                }
+                (title, author)
+            };
+
             let mut left = vec![StatsLine::Header("Reading".to_string()),
                                 StatsLine::Item(format!("Today: {}", format_duration(stats.today))),
                                 StatsLine::Item(format!("Streak: {} (60 min/day)", days_label(stats.streak))),
@@ -2576,29 +2587,91 @@ impl Reader {
             }
             left.push(StatsLine::Item(format!("Time: {}", format_duration(stats.current_book_seconds))));
 
-            let mut right = vec![StatsLine::Header("By book".to_string())];
-            if stats.books.is_empty() {
-                right.push(StatsLine::Item("No reading recorded yet".to_string()));
-            } else {
-                for (title, seconds, share) in stats.books.iter().take(8) {
-                    right.push(StatsLine::Item(format!("{} — {} · {:.0}%", title, format_duration(*seconds), share * 100.0)));
+            let mut in_progress = Vec::new();
+            for info in context.library.db.values() {
+                let reader = match info.reader.as_ref() {
+                    Some(reader) => reader,
+                    None => continue,
+                };
+                if reader.finished {
+                    continue;
+                }
+                let is_current = info.file.path == self.info.file.path && !self.ephemeral;
+                let (current_page, pages_count) = if is_current {
+                    (self.current_page, self.pages_count)
+                } else {
+                    (reader.current_page, reader.pages_count)
+                };
+                if pages_count == 0 {
+                    continue;
+                }
+                let progress = ((current_page + 1) as f32 / pages_count as f32 * 100.0).clamp(0.0, 100.0);
+                let seconds = stats.books.iter()
+                                         .find(|b| b.path == info.file.path)
+                                         .map(|b| b.seconds)
+                                         .unwrap_or(0);
+                in_progress.push((reader.opened, info.title(), progress, seconds, info.file.path.clone()));
+            }
+
+            if !self.ephemeral && !self.finished && self.pages_count > 0 {
+                let path = self.info.file.path.clone();
+                if !in_progress.iter().any(|(_, _, _, _, p)| p == &path) {
+                    let progress = ((self.current_page + 1) as f32 / self.pages_count as f32 * 100.0).clamp(0.0, 100.0);
+                    in_progress.push((Local::now().naive_local(), self.info.title(),
+                                      progress, stats.current_book_seconds, path));
                 }
             }
 
+            in_progress.sort_by(|a, b| b.0.cmp(&a.0));
+
+            let mut right = vec![StatsLine::Header("In progress".to_string())];
+            if in_progress.is_empty() {
+                right.push(StatsLine::Item("None".to_string()));
+            } else {
+                for (_, title, progress, seconds, _) in in_progress.iter().take(7) {
+                    if *seconds > 0 {
+                        right.push(StatsLine::Item(format!("{} — {:.0}% · {}", title, progress, format_duration(*seconds))));
+                    } else {
+                        right.push(StatsLine::Item(format!("{} — {:.0}%", title, progress)));
+                    }
+                }
+            }
+
+            let total: u64 = stats.books.iter().map(|b| b.seconds).sum();
+            let mut author_totals: BTreeMap<String, u64> = BTreeMap::new();
+            for entry in &stats.books {
+                let (_, author) = resolve(entry);
+                let author = if author.is_empty() { "Unknown author".to_string() } else { author };
+                *author_totals.entry(author).or_insert(0) += entry.seconds;
+            }
+            let mut authors = author_totals.into_iter()
+                                           .map(|(author, seconds)| {
+                                               let share = if total > 0 { seconds as f32 / total as f32 } else { 0.0 };
+                                               (author, seconds, share)
+                                           })
+                                           .collect::<Vec<(String, u64, f32)>>();
+            authors.sort_by(|a, b| b.1.cmp(&a.1));
+
             right.push(StatsLine::Separator);
             right.push(StatsLine::Header("By author".to_string()));
-            if stats.authors.is_empty() {
+            if authors.is_empty() {
                 right.push(StatsLine::Item("No reading recorded yet".to_string()));
             } else {
-                for (author, seconds, share) in stats.authors.iter().take(6) {
+                for (author, seconds, share) in authors.iter().take(5) {
                     right.push(StatsLine::Item(format!("{} — {} · {:.0}%", author, format_duration(*seconds), share * 100.0)));
                 }
             }
 
-            let mut finished: Vec<(String, String)> = context.library.db.values()
-                .filter(|info| info.reader.as_ref().map_or(false, |r| r.finished))
-                .map(|info| (info.title(), info.author.clone()))
-                .collect();
+            let mut finished: Vec<(String, u64)> = Vec::new();
+            for info in context.library.db.values() {
+                if info.reader.as_ref().map_or(false, |r| r.finished) {
+                    let seconds = stats.books.iter()
+                                             .find(|b| b.path == info.file.path)
+                                             .map(|b| b.seconds)
+                                             .unwrap_or(0);
+                    finished.push((info.title(), seconds));
+                }
+            }
 
             if self.finished && !self.ephemeral {
                 let title = if self.info.title.is_empty() {
@@ -2607,7 +2680,7 @@ impl Reader {
                     self.info.title.clone()
                 };
                 if !finished.iter().any(|(t, _)| t == &title) {
-                    finished.push((title, self.info.author.clone()));
+                    finished.push((title, stats.current_book_seconds));
                 }
             }
 
@@ -2619,19 +2692,21 @@ impl Reader {
             if finished.is_empty() {
                 right.push(StatsLine::Item("None yet".to_string()));
             } else {
-                for (title, author) in finished.iter().take(6) {
-                    if author.is_empty() {
-                        right.push(StatsLine::Item(format!("• {}", title)));
+                for (title, seconds) in finished.iter().take(5) {
+                    if *seconds > 0 {
+                        right.push(StatsLine::Item(format!("• {} — {}", title, format_duration(*seconds))));
                     } else {
-                        right.push(StatsLine::Item(format!("• {} — {}", title, author)));
+                        right.push(StatsLine::Item(format!("• {}", title)));
                     }
                 }
             }
 
             let (width, height) = context.display.dims;
-            let margin = scale_by_dpi(SMALL_BAR_HEIGHT, CURRENT_DEVICE.dpi) as i32;
-            let panel_rect = rect![margin, margin,
-                                   width as i32 - margin, height as i32 - margin];
+            let panel_width = (width as f32 * 0.75) as i32;
+            let panel_height = (height as f32 * 0.62) as i32;
+            let x_min = (width as i32 - panel_width) / 2;
+            let y_min = (height as i32 - panel_height) / 2;
+            let panel_rect = rect![x_min, y_min, x_min + panel_width, y_min + panel_height];
 
             let panel = StatsPanel::new(panel_rect, left, right);
             rq.add(RenderData::new(panel.id(), *panel.rect(), UpdateMode::Gui));

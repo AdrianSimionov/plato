@@ -103,9 +103,9 @@ impl View for StatsPanel {
             (font.x_heights.0 as i32, font.em() as i32)
         };
 
-        let padding = 2 * em;
-        let column_gap = 2 * em;
-        let line_height = x_height + em / 2;
+        let padding = em;
+        let column_gap = em;
+        let line_height = x_height + em / 3;
         let column_width = (self.rect.width() as i32 - 2 * padding - column_gap) / 2;
         let top = self.rect.min.y + padding;
         let max_lines = ((self.rect.height() as i32 - 2 * padding) / line_height).max(1) as usize;
