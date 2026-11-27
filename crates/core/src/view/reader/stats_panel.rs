@@ -1,0 +1,147 @@
+use crate::device::CURRENT_DEVICE;
+use crate::font::{Fonts, font_from_style, NORMAL_STYLE, SPECIAL_STYLE};
+use crate::framebuffer::Framebuffer;
+use crate::geom::{Rectangle, CornerSpec, BorderSpec};
+use crate::color::{BLACK, WHITE, TEXT_NORMAL, SEPARATOR_STRONG};
+use crate::unit::scale_by_dpi;
+use crate::view::{View, Event, Hub, Bus, Id, ID_FEEDER, RenderQueue, ViewId};
+use crate::view::{BORDER_RADIUS_MEDIUM, THICKNESS_LARGE};
+use crate::gesture::GestureEvent;
+use crate::context::Context;
+
+pub enum StatsLine {
+    Header(String),
+    Item(String),
+    Separator,
+}
+
+pub struct StatsPanel {
+    id: Id,
+    rect: Rectangle,
+    children: Vec<Box<dyn View>>,
+    left: Vec<StatsLine>,
+    right: Vec<StatsLine>,
+    view_id: ViewId,
+}
+
+impl StatsPanel {
+    pub fn new(rect: Rectangle, left: Vec<StatsLine>, right: Vec<StatsLine>) -> StatsPanel {
+        StatsPanel {
+            id: ID_FEEDER.next(),
+            rect,
+            children: Vec::new(),
+            left,
+            right,
+            view_id: ViewId::ReadingStatsMenu,
+        }
+    }
+
+    fn draw_column(&self, fb: &mut dyn Framebuffer, fonts: &mut Fonts, lines: &[StatsLine],
+                   x: i32, width: i32, top: i32, line_height: i32, x_height: i32, max_lines: usize) {
+        let dpi = CURRENT_DEVICE.dpi;
+        let truncated = lines.len() > max_lines && max_lines > 0;
+        let visible = if truncated { max_lines - 1 } else { lines.len() };
+
+        let mut y = top;
+        for line in lines.iter().take(visible) {
+            match line {
+                StatsLine::Separator => {
+                    let sep_y = y + line_height / 2;
+                    fb.draw_rectangle(&rect![x, sep_y, x + width, sep_y + 1], SEPARATOR_STRONG);
+                },
+                StatsLine::Header(text) => {
+                    let font = font_from_style(fonts, &SPECIAL_STYLE, dpi);
+                    let plan = font.plan(text, Some(width), None);
+                    let baseline = y + (line_height + x_height) / 2;
+                    font.render(fb, TEXT_NORMAL[1], &plan, pt!(x, baseline));
+                },
+                StatsLine::Item(text) => {
+                    let font = font_from_style(fonts, &NORMAL_STYLE, dpi);
+                    let plan = font.plan(text, Some(width), None);
+                    let baseline = y + (line_height + x_height) / 2;
+                    font.render(fb, TEXT_NORMAL[1], &plan, pt!(x, baseline));
+                },
+            }
+            y += line_height;
+        }
+
+        if truncated {
+            let font = font_from_style(fonts, &NORMAL_STYLE, dpi);
+            let plan = font.plan("…", Some(width), None);
+            let baseline = y + (line_height + x_height) / 2;
+            font.render(fb, TEXT_NORMAL[1], &plan, pt!(x, baseline));
+        }
+    }
+}
+
+impl View for StatsPanel {
+    fn handle_event(&mut self, evt: &Event, _hub: &Hub, bus: &mut Bus, _rq: &mut RenderQueue, _context: &mut Context) -> bool {
+        match *evt {
+            Event::Gesture(GestureEvent::Tap(_)) |
+            Event::Gesture(GestureEvent::HoldFingerShort(..)) => {
+                bus.push_back(Event::Close(self.view_id));
+                true
+            },
+            Event::Gesture(..) => true,
+            _ => false,
+        }
+    }
+
+    fn render(&self, fb: &mut dyn Framebuffer, _rect: Rectangle, fonts: &mut Fonts) {
+        let dpi = CURRENT_DEVICE.dpi;
+        let border_radius = scale_by_dpi(BORDER_RADIUS_MEDIUM, dpi) as i32;
+        let border_thickness = scale_by_dpi(THICKNESS_LARGE, dpi) as u16;
+
+        fb.draw_rounded_rectangle_with_border(&self.rect,
+                                              &CornerSpec::Uniform(border_radius),
+                                              &BorderSpec { thickness: border_thickness,
+                                                            color: BLACK },
+                                              &WHITE);
+
+        let (x_height, em) = {
+            let font = font_from_style(fonts, &NORMAL_STYLE, dpi);
+            (font.x_heights.0 as i32, font.em() as i32)
+        };
+
+        let padding = 2 * em;
+        let column_gap = 2 * em;
+        let line_height = x_height + em / 2;
+        let column_width = (self.rect.width() as i32 - 2 * padding - column_gap) / 2;
+        let top = self.rect.min.y + padding;
+        let max_lines = ((self.rect.height() as i32 - 2 * padding) / line_height).max(1) as usize;
+
+        let left_x = self.rect.min.x + padding;
+        let right_x = left_x + column_width + column_gap;
+
+        self.draw_column(fb, fonts, &self.left, left_x, column_width, top, line_height, x_height, max_lines);
+        self.draw_column(fb, fonts, &self.right, right_x, column_width, top, line_height, x_height, max_lines);
+    }
+
+    fn is_background(&self) -> bool {
+        true
+    }
+
+    fn rect(&self) -> &Rectangle {
+        &self.rect
+    }
+
+    fn rect_mut(&mut self) -> &mut Rectangle {
+        &mut self.rect
+    }
+
+    fn children(&self) -> &Vec<Box<dyn View>> {
+        &self.children
+    }
+
+    fn children_mut(&mut self) -> &mut Vec<Box<dyn View>> {
+        &mut self.children
+    }
+
+    fn id(&self) -> Id {
+        self.id
+    }
+
+    fn view_id(&self) -> Option<ViewId> {
+        Some(self.view_id)
+    }
+}

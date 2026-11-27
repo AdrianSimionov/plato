@@ -4,6 +4,7 @@ mod results_bar;
 mod margin_cropper;
 mod chapter_label;
 mod results_label;
+mod stats_panel;
 
 use std::thread;
 use std::sync::{Arc, Mutex};
@@ -35,6 +36,7 @@ use super::top_bar::TopBar;
 use self::tool_bar::ToolBar;
 use self::bottom_bar::BottomBar;
 use self::results_bar::ResultsBar;
+use self::stats_panel::{StatsPanel, StatsLine};
 use crate::view::common::{locate, rlocate, locate_by_id};
 use crate::view::common::{toggle_main_menu, toggle_battery_menu, toggle_clock_menu};
 use crate::view::filler::Filler;
@@ -80,6 +82,7 @@ fn content_rect(rect: Rectangle) -> Rectangle {
 }
 
 const MAX_SECONDS_PER_PAGE: u64 = 60;
+const STREAK_MIN_SECONDS: u64 = 60 * 60;
 
 fn format_duration(seconds: u64) -> String {
     let minutes = seconds / 60;
@@ -102,6 +105,7 @@ fn days_label(days: u32) -> String {
 struct BookStat {
     seconds: u64,
     title: String,
+    author: String,
 }
 
 struct ReadingStats {
@@ -113,6 +117,8 @@ struct ReadingStats {
     daily_average: u64,
     best_day: Option<(String, u64)>,
     books: Vec<(String, u64, f32)>,
+    authors: Vec<(String, u64, f32)>,
+    current_book_seconds: u64,
 }
 
 pub struct ReadingTimer {
@@ -122,17 +128,18 @@ pub struct ReadingTimer {
     books: BTreeMap<PathBuf, BookStat>,
     current_book: Option<PathBuf>,
     current_title: String,
+    current_author: String,
     last_activity: Instant,
     paused: bool,
     dirty: bool,
 }
 
 impl ReadingTimer {
-    fn new(path: PathBuf, book: Option<(PathBuf, String)>) -> ReadingTimer {
+    fn new(path: PathBuf, book: Option<(PathBuf, String, String)>) -> ReadingTimer {
         let books_path = path.with_file_name("reading-time-books");
-        let (current_book, current_title) = match book {
-            Some((path, title)) => (Some(path), title),
-            None => (None, String::new()),
+        let (current_book, current_title, current_author) = match book {
+            Some((path, title, author)) => (Some(path), title, author),
+            None => (None, String::new(), String::new()),
         };
         let mut timer = ReadingTimer {
             path,
@@ -141,6 +148,7 @@ impl ReadingTimer {
             books: BTreeMap::new(),
             current_book,
             current_title,
+            current_author,
             last_activity: Instant::now(),
             paused: false,
             dirty: false,
@@ -162,11 +170,12 @@ impl ReadingTimer {
         }
         if let Ok(text) = std::fs::read_to_string(&self.books_path) {
             for line in text.lines() {
-                let mut parts = line.splitn(3, '\t');
+                let mut parts = line.splitn(4, '\t');
                 if let Some(seconds) = parts.next().and_then(|s| s.parse().ok()) {
                     if let Some(path) = parts.next() {
                         let title = parts.next().unwrap_or("").to_string();
-                        self.books.insert(PathBuf::from(path), BookStat { seconds, title });
+                        let author = parts.next().unwrap_or("").to_string();
+                        self.books.insert(PathBuf::from(path), BookStat { seconds, title, author });
                     }
                 }
             }
@@ -184,7 +193,7 @@ impl ReadingTimer {
         let _ = std::fs::write(&self.path, text);
         let mut text = String::new();
         for (path, stat) in &self.books {
-            text.push_str(&format!("{}\t{}\t{}\n", stat.seconds, path.display(), stat.title));
+            text.push_str(&format!("{}\t{}\t{}\t{}\n", stat.seconds, path.display(), stat.title, stat.author));
         }
         let _ = std::fs::write(&self.books_path, text);
         self.dirty = false;
@@ -214,11 +223,15 @@ impl ReadingTimer {
         *self.history.entry(Self::today_key()).or_insert(0) += credit;
         if let Some(ref book) = self.current_book {
             let title = self.current_title.clone();
+            let author = self.current_author.clone();
             let stat = self.books.entry(book.clone())
-                                  .or_insert_with(|| BookStat { seconds: 0, title: title.clone() });
+                                  .or_insert_with(|| BookStat { seconds: 0, title: title.clone(), author: author.clone() });
             stat.seconds += credit;
             if !title.is_empty() {
                 stat.title = title;
+            }
+            if !author.is_empty() {
+                stat.author = author;
             }
         }
         self.dirty = true;
@@ -300,12 +313,12 @@ impl ReadingTimer {
 
         let mut streak = 0;
         let mut date = today_date;
-        if self.day_seconds(date) == 0 {
+        if self.day_seconds(date) < STREAK_MIN_SECONDS {
             if let Some(previous) = date.pred_opt() {
                 date = previous;
             }
         }
-        while self.day_seconds(date) > 0 {
+        while self.day_seconds(date) >= STREAK_MIN_SECONDS {
             streak += 1;
             match date.pred_opt() {
                 Some(previous) => date = previous,
@@ -329,6 +342,31 @@ impl ReadingTimer {
                                   .collect::<Vec<(String, u64, f32)>>();
         books.sort_by(|a, b| b.1.cmp(&a.1));
 
+        let mut author_totals: BTreeMap<String, u64> = BTreeMap::new();
+        for b in self.books.values() {
+            if b.seconds == 0 {
+                continue;
+            }
+            let author = if b.author.is_empty() {
+                "Unknown author".to_string()
+            } else {
+                b.author.clone()
+            };
+            *author_totals.entry(author).or_insert(0) += b.seconds;
+        }
+        let mut authors = author_totals.into_iter()
+                                       .map(|(author, seconds)| {
+                                           let share = if total > 0 { seconds as f32 / total as f32 } else { 0.0 };
+                                           (author, seconds, share)
+                                       })
+                                       .collect::<Vec<(String, u64, f32)>>();
+        authors.sort_by(|a, b| b.1.cmp(&a.1));
+
+        let current_book_seconds = self.current_book.as_ref()
+                                                    .and_then(|path| self.books.get(path))
+                                                    .map(|b| b.seconds)
+                                                    .unwrap_or(0);
+
         ReadingStats {
             today,
             week,
@@ -338,6 +376,8 @@ impl ReadingTimer {
             daily_average,
             best_day,
             books,
+            authors,
+            current_book_seconds,
         }
     }
 }
@@ -655,7 +695,7 @@ impl Reader {
 
             let reading_timer = ReadingTimer::new(
                 context.library.home.join(".adds").join("plato").join("reading-time"),
-                Some((info.file.path.clone(), info.title.clone())),
+                Some((info.file.path.clone(), info.title.clone(), info.author.clone())),
             );
 
             Some(Reader {
@@ -2500,7 +2540,7 @@ impl Reader {
         }
     }
 
-    fn toggle_reading_stats_menu(&mut self, rect: Rectangle, enable: Option<bool>, rq: &mut RenderQueue, context: &mut Context) {
+    fn toggle_reading_stats_menu(&mut self, _rect: Rectangle, enable: Option<bool>, rq: &mut RenderQueue, context: &mut Context) {
         if let Some(index) = locate_by_id(self, ViewId::ReadingStatsMenu) {
             if let Some(true) = enable {
                 return;
@@ -2514,45 +2554,88 @@ impl Reader {
             }
 
             let stats = self.reading_timer.stats();
-            let mut entries = vec![EntryKind::Message(format!("Today: {}", format_duration(stats.today)), None),
-                                   EntryKind::Message(format!("Streak: {}", days_label(stats.streak)), None),
-                                   EntryKind::Separator,
-                                   EntryKind::Message(format!("This week: {}", format_duration(stats.week)), None),
-                                   EntryKind::Message(format!("This month: {}", format_duration(stats.month)), None),
-                                   EntryKind::Message(format!("All time: {}", format_duration(stats.all_time)), None),
-                                   EntryKind::Message(format!("Daily average: {}", format_duration(stats.daily_average)), None)];
+
+            let mut left = vec![StatsLine::Header("Reading".to_string()),
+                                StatsLine::Item(format!("Today: {}", format_duration(stats.today))),
+                                StatsLine::Item(format!("Streak: {} (60 min/day)", days_label(stats.streak))),
+                                StatsLine::Separator,
+                                StatsLine::Item(format!("This week: {}", format_duration(stats.week))),
+                                StatsLine::Item(format!("This month: {}", format_duration(stats.month))),
+                                StatsLine::Item(format!("All time: {}", format_duration(stats.all_time))),
+                                StatsLine::Item(format!("Daily average: {}", format_duration(stats.daily_average)))];
 
             if let Some((label, seconds)) = &stats.best_day {
-                entries.push(EntryKind::Message(format!("Best day: {} · {}", label, format_duration(*seconds)), None));
+                left.push(StatsLine::Item(format!("Best day: {} · {}", label, format_duration(*seconds))));
             }
 
-            if !stats.books.is_empty() {
-                entries.push(EntryKind::Separator);
-                entries.push(EntryKind::Message("By book".to_string(), None));
-
-                let take = 5.min(stats.books.len());
-                for (title, seconds, share) in stats.books.iter().take(take) {
-                    entries.push(EntryKind::Message(format!("{} — {} · {:.0}%", title, format_duration(*seconds), share * 100.0), None));
-                }
-
-                if stats.books.len() > take {
-                    let rest = stats.books.iter()
-                                          .skip(take)
-                                          .map(|(title, seconds, share)| EntryKind::Message(format!("{} — {} · {:.0}%", title, format_duration(*seconds), share * 100.0), None))
-                                          .collect::<Vec<EntryKind>>();
-                    entries.push(EntryKind::SubMenu("More books".to_string(), rest));
-                }
-            }
-
+            left.push(StatsLine::Separator);
+            left.push(StatsLine::Header("This book".to_string()));
             if self.pages_count > 0 {
                 let progress = ((self.current_page + 1) as f32 / self.pages_count as f32 * 100.0).clamp(0.0, 100.0);
-                entries.push(EntryKind::Separator);
-                entries.push(EntryKind::Message(format!("This book: {:.0}% read", progress), None));
+                left.push(StatsLine::Item(format!("Progress: {:.0}%", progress)));
+            }
+            left.push(StatsLine::Item(format!("Time: {}", format_duration(stats.current_book_seconds))));
+
+            let mut right = vec![StatsLine::Header("By book".to_string())];
+            if stats.books.is_empty() {
+                right.push(StatsLine::Item("No reading recorded yet".to_string()));
+            } else {
+                for (title, seconds, share) in stats.books.iter().take(8) {
+                    right.push(StatsLine::Item(format!("{} — {} · {:.0}%", title, format_duration(*seconds), share * 100.0)));
+                }
             }
 
-            let stats_menu = Menu::new(rect, ViewId::ReadingStatsMenu, MenuKind::DropDown, entries, context);
-            rq.add(RenderData::new(stats_menu.id(), *stats_menu.rect(), UpdateMode::Gui));
-            self.children.push(Box::new(stats_menu) as Box<dyn View>);
+            right.push(StatsLine::Separator);
+            right.push(StatsLine::Header("By author".to_string()));
+            if stats.authors.is_empty() {
+                right.push(StatsLine::Item("No reading recorded yet".to_string()));
+            } else {
+                for (author, seconds, share) in stats.authors.iter().take(6) {
+                    right.push(StatsLine::Item(format!("{} — {} · {:.0}%", author, format_duration(*seconds), share * 100.0)));
+                }
+            }
+
+            let mut finished: Vec<(String, String)> = context.library.db.values()
+                .filter(|info| info.reader.as_ref().map_or(false, |r| r.finished))
+                .map(|info| (info.title(), info.author.clone()))
+                .collect();
+
+            if self.finished && !self.ephemeral {
+                let title = if self.info.title.is_empty() {
+                    self.info.file_stem()
+                } else {
+                    self.info.title.clone()
+                };
+                if !finished.iter().any(|(t, _)| t == &title) {
+                    finished.push((title, self.info.author.clone()));
+                }
+            }
+
+            finished.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+
+            right.push(StatsLine::Separator);
+            right.push(StatsLine::Header("Finished books".to_string()));
+            right.push(StatsLine::Item(format!("{} finished", finished.len())));
+            if finished.is_empty() {
+                right.push(StatsLine::Item("None yet".to_string()));
+            } else {
+                for (title, author) in finished.iter().take(6) {
+                    if author.is_empty() {
+                        right.push(StatsLine::Item(format!("• {}", title)));
+                    } else {
+                        right.push(StatsLine::Item(format!("• {} — {}", title, author)));
+                    }
+                }
+            }
+
+            let (width, height) = context.display.dims;
+            let margin = scale_by_dpi(SMALL_BAR_HEIGHT, CURRENT_DEVICE.dpi) as i32;
+            let panel_rect = rect![margin, margin,
+                                   width as i32 - margin, height as i32 - margin];
+
+            let panel = StatsPanel::new(panel_rect, left, right);
+            rq.add(RenderData::new(panel.id(), *panel.rect(), UpdateMode::Gui));
+            self.children.push(Box::new(panel) as Box<dyn View>);
         }
     }
 
