@@ -2,9 +2,16 @@
 # Bring the MTK Bluetooth stack up after Nickel has exited and connect the
 # paired Kobo Remote. Plato's hotplug input scanner picks the remote up once
 # it appears as an evdev device.
+#
+# This script is a long-lived single-instance supervisor. It keeps the remote
+# connected while Plato runs, verifies the remote's evdev node (BlueZ can
+# report Connected while the HID channel is dead), and forces a reconnect when
+# needed. A new instance replaces the previous one.
 
 LOG=/mnt/onboard/.adds/plato/bt-remote.log
 MARKER=/tmp/plato-bt-used
+PIDFILE=/tmp/plato-bt.pid
+STATUS=/tmp/plato-bt-status
 BTDEV=/dev/stpbt
 DBUS=com.kobo.mtk.bluedroid
 ADAPTER=/org/bluez/hci0
@@ -14,23 +21,23 @@ log() {
 }
 
 dbus() {
-  dbus-send --system --print-reply "$@" >> "$LOG" 2>&1
+  dbus-send --system --print-reply --reply-timeout=3000 "$@" >> "$LOG" 2>&1
 }
 
 powered() {
-  dbus-send --system --print-reply --dest="$DBUS" "$ADAPTER" \
+  dbus-send --system --print-reply --reply-timeout=2000 --dest="$DBUS" "$ADAPTER" \
     org.freedesktop.DBus.Properties.Get \
     string:org.bluez.Adapter1 string:Powered 2>/dev/null | grep -q 'boolean true'
 }
 
 connected() {
-  dbus-send --system --print-reply --dest="$DBUS" "$1" \
+  dbus-send --system --print-reply --reply-timeout=2000 --dest="$DBUS" "$1" \
     org.freedesktop.DBus.Properties.Get \
     string:org.bluez.Device1 string:Connected 2>/dev/null | grep -q 'boolean true'
 }
 
 find_remote() {
-  dbus-send --system --print-reply --dest="$DBUS" / \
+  dbus-send --system --print-reply --reply-timeout=3000 --dest="$DBUS" / \
     org.freedesktop.DBus.ObjectManager.GetManagedObjects 2>/dev/null |
   awk '
     /object path "\/org\/bluez\/hci0\/dev_/ {
@@ -51,7 +58,57 @@ find_remote() {
   '
 }
 
-log "starting"
+# BlueZ uses the canonical address in the object path (dev_AA_BB_CC_DD_EE_FF)
+# while the evdev device exposes it byte-reversed in UNIQ. Accept either, and
+# fall back to the device name.
+evdev_present() {
+  devpath=$1
+  [ -n "$devpath" ] || return 1
+  hex=${devpath##*/dev_}
+  case "$hex" in
+    ""|*[!0-9A-Fa-f_]*) return 1 ;;
+  esac
+  canon=$(echo "$hex" | tr '_' ':')
+  rev=$(echo "$canon" | awk -F: '{for(i=NF;i>0;i--) printf "%s%s", $i, (i>1?":":"")}')
+  for mac in "$canon" "$rev"; do
+    grep -qis "UNIQ=\"$mac\"" /sys/class/input/event*/device/uevent 2>/dev/null && return 0
+  done
+  grep -qis 'NAME="Kobo Remote"' /sys/class/input/event*/device/uevent 2>/dev/null
+}
+
+set_status() {
+  [ "$(cat "$STATUS" 2>/dev/null)" = "$1" ] || echo "$1" > "$STATUS"
+}
+
+# Single instance: replace a supervisor left over from a previous Plato run.
+if [ -f "$PIDFILE" ]; then
+  old=$(cat "$PIDFILE" 2>/dev/null)
+  if [ -n "$old" ] && kill -0 "$old" 2>/dev/null &&
+     tr '\0' ' ' < "/proc/$old/cmdline" 2>/dev/null | grep -q 'bt-remote'; then
+    log "stopping previous supervisor (pid $old)"
+    kill "$old" 2>/dev/null
+    sleep 1
+    kill -9 "$old" 2>/dev/null
+  fi
+fi
+
+# Legacy instances did not write a PID file and left detached keep-alive
+# subshells behind. Stop any of those too.
+for p in $(ps | awk '/[b]t-remote\.sh/ {print $1}'); do
+  [ "$p" = "$$" ] && continue
+  kill "$p" 2>/dev/null
+done
+
+echo $$ > "$PIDFILE"
+trap 'rm -f "$PIDFILE"' EXIT
+trap 'exit 0' INT TERM
+
+if [ -f "$LOG" ] && [ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt 262144 ]; then
+  mv "$LOG" "$LOG.1" 2>/dev/null
+  log "rotated log"
+fi
+
+log "starting (pid $$)"
 
 # The WMT radio stack is normally loaded by Nickel. If nothing has used the
 # radio since boot, load it exactly as Nickel does before contacting the
@@ -108,10 +165,10 @@ while [ "$i" -lt 15 ]; do
   i=$((i + 1))
 done
 if ! powered; then
-  log "adapter did not power on"
-  exit 1
+  log "adapter did not power on; supervisor will keep trying"
+else
+  log "adapter powered after $i attempt(s)"
 fi
-log "adapter powered after $i attempt(s)"
 
 connect_remote() {
   devpath=$(find_remote)
@@ -156,10 +213,10 @@ done
 
 if [ "$connected_ok" = 1 ]; then
   log "remote connected"
-  echo connected > /tmp/plato-bt-status
+  set_status connected
 else
   log "remote did not connect"
-  echo failed > /tmp/plato-bt-status
+  set_status failed
 fi
 
 # If this script powered the Wi-Fi function just to bring the combo chip up,
@@ -171,33 +228,124 @@ if [ "$WIFI_POWERED" = 1 ] && ! pidof wpa_supplicant >/dev/null 2>&1; then
   log "released Wi-Fi function"
 fi
 
-# Keep the remote connected while Plato is running so the first button press
-# after an idle period isn't delayed by a reconnect. Best effort: stop once
-# Plato exits or after a few minutes if the remote is off or out of range.
-(
-  failures=0
-  while [ "$failures" -lt 30 ]; do
-    sleep 15
-    pidof plato >/dev/null 2>&1 || break
-    devpath=$(find_remote)
-    if [ -z "$devpath" ]; then
-      failures=$((failures + 1))
-      continue
-    fi
-    if connected "$devpath"; then
-      failures=0
-      continue
-    fi
-    dbus-send --system --print-reply --dest="$DBUS" "$devpath" \
-      org.bluez.Device1.Connect >/dev/null 2>&1
-    if connected "$devpath"; then
-      log "keep-alive reconnected remote"
-      failures=0
-    else
-      failures=$((failures + 1))
-    fi
-  done
-  log "keep-alive stopped"
-) </dev/null >/dev/null 2>&1 &
+# Wait for Plato (bt-remote.sh is started just before ./plato), then supervise
+# that exact process. If Plato restarts, a new script instance takes over.
+i=0
+PLATO_PID=""
+while [ "$i" -lt 90 ]; do
+  PLATO_PID=$(pidof -s plato 2>/dev/null)
+  [ -n "$PLATO_PID" ] && break
+  sleep 1
+  i=$((i + 1))
+done
+if [ -z "$PLATO_PID" ]; then
+  log "Plato did not start; supervisor exiting"
+  exit 1
+fi
+log "supervising Plato pid $PLATO_PID"
 
-log "done"
+failures=0
+backoff=15
+last_force=0
+last_ok=0
+
+while true; do
+  sleep "$backoff"
+
+  current=$(pidof -s plato 2>/dev/null)
+  if [ "$current" != "$PLATO_PID" ]; then
+    log "Plato exited or restarted (pid ${current:-none}); supervisor stopping"
+    break
+  fi
+
+  if ! powered; then
+    log "adapter is not powered; powering on"
+    dbus --dest="$DBUS" / com.kobo.bluetooth.BluedroidManager1.On
+    dbus --dest="$DBUS" "$ADAPTER" org.freedesktop.DBus.Properties.Set \
+      string:org.bluez.Adapter1 string:Powered variant:boolean:true
+    sleep 1
+  fi
+
+  devpath=$(find_remote)
+  if [ -z "$devpath" ]; then
+    failures=$((failures + 1))
+    [ $((failures % 4)) -eq 1 ] && log "remote not listed (attempt $failures)"
+    if [ "$backoff" -lt 60 ]; then
+      backoff=$((backoff * 2))
+      [ "$backoff" -gt 60 ] && backoff=60
+    fi
+    continue
+  fi
+
+  if connected "$devpath"; then
+    if evdev_present "$devpath"; then
+      if [ "$last_ok" -eq 0 ] || [ "$failures" -ne 0 ]; then
+        log "remote connected; evdev present"
+      fi
+      set_status connected
+      last_ok=1
+      failures=0
+      backoff=15
+      continue
+    fi
+
+    now=$(date +%s)
+    if [ $((now - last_force)) -ge 60 ]; then
+      log "BlueZ reports connected but no evdev; forcing reconnect"
+      last_force=$now
+      last_ok=0
+      dbus --dest="$DBUS" "$devpath" org.bluez.Device1.Disconnect
+      sleep 2
+      dbus --dest="$DBUS" "$devpath" org.bluez.Device1.Connect
+      j=0
+      while [ "$j" -lt 10 ]; do
+        evdev_present "$devpath" && break
+        sleep 1
+        j=$((j + 1))
+      done
+      if evdev_present "$devpath"; then
+        log "evdev returned after reconnect"
+        set_status connected
+        last_ok=1
+        failures=0
+        backoff=15
+      else
+        failures=$((failures + 1))
+        set_status failed
+      fi
+    else
+      log "connected without evdev; reconnect rate-limited"
+      failures=$((failures + 1))
+    fi
+    continue
+  fi
+
+  if [ "$failures" -eq 0 ]; then
+    log "remote disconnected; connecting"
+  fi
+  dbus --dest="$DBUS" "$devpath" org.bluez.Device1.Connect
+  j=0
+  ok=0
+  while [ "$j" -lt 10 ]; do
+    connected "$devpath" && { ok=1; break; }
+    sleep 1
+    j=$((j + 1))
+  done
+  if [ "$ok" = 1 ]; then
+    log "remote reconnected"
+    set_status connected
+    last_ok=0
+    failures=0
+    backoff=15
+  else
+    failures=$((failures + 1))
+    [ $((failures % 4)) -eq 1 ] && log "reconnect failed (attempt $failures)"
+    set_status failed
+    if [ "$backoff" -lt 60 ]; then
+      backoff=$((backoff * 2))
+      [ "$backoff" -gt 60 ] && backoff=60
+    fi
+  fi
+done
+
+log "supervisor stopped"

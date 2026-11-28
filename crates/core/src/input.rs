@@ -299,7 +299,7 @@ fn scan_dynamic_keyboards(static_paths: &[String], existing_dynamic: &[String]) 
     let mut keyboards = Vec::new();
     let mut seen_identities = HashSet::new();
 
-    for path in static_paths.iter().chain(existing_dynamic.iter()) {
+    for path in static_paths.iter() {
         if let Some(identity) = get_device_identity(path) {
             seen_identities.insert(identity);
         }
@@ -372,17 +372,28 @@ pub fn parse_raw_events(paths: &[String], tx: &Sender<TaggedInputEvent>) -> Resu
 
             let mut stale = Vec::new();
             for (i, path) in dynamic_paths.iter().enumerate() {
-                if !Path::new(path).exists() {
+                if !Path::new(path).exists() || get_device_identity(path).is_none() {
                     stale.push(i);
                 }
             }
             for &i in stale.iter().rev() {
+                eprintln!("[input] removed stale dynamic keyboard {}", dynamic_paths[i]);
                 dynamic_files.remove(i);
                 dynamic_pfds.remove(i);
                 dynamic_paths.remove(i);
             }
 
             for path in scan_dynamic_keyboards(&static_paths, &dynamic_paths) {
+                if let Some(identity) = get_device_identity(&path) {
+                    if let Some(pos) = dynamic_paths.iter()
+                                                    .position(|p| get_device_identity(p).as_deref() == Some(identity.as_str())) {
+                        eprintln!("[input] replacing dynamic keyboard {} with {} (same identity)",
+                                  dynamic_paths[pos], path);
+                        dynamic_files.remove(pos);
+                        dynamic_pfds.remove(pos);
+                        dynamic_paths.remove(pos);
+                    }
+                }
                 if let Ok(file) = File::open(&path) {
                     let fd = file.as_raw_fd();
                     dynamic_pfds.push(libc::pollfd {
@@ -391,6 +402,7 @@ pub fn parse_raw_events(paths: &[String], tx: &Sender<TaggedInputEvent>) -> Resu
                         revents: 0,
                     });
                     dynamic_files.push(file);
+                    eprintln!("[input] added dynamic keyboard {}", path);
                     dynamic_paths.push(path);
                 }
             }
@@ -408,6 +420,11 @@ pub fn parse_raw_events(paths: &[String], tx: &Sender<TaggedInputEvent>) -> Resu
 
         let ret = unsafe { libc::poll(all_pfds.as_mut_ptr(), all_pfds.len() as libc::nfds_t, timeout_ms) };
         if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            eprintln!("[input] poll failed: {}", err);
             break;
         }
 
@@ -451,6 +468,7 @@ pub fn parse_raw_events(paths: &[String], tx: &Sender<TaggedInputEvent>) -> Resu
         }
 
         for &i in to_remove.iter().rev() {
+            eprintln!("[input] removed dynamic keyboard {}", dynamic_paths[i]);
             dynamic_files.remove(i);
             dynamic_pfds.remove(i);
             dynamic_paths.remove(i);
