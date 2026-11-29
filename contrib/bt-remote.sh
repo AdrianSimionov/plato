@@ -36,6 +36,38 @@ connected() {
     string:org.bluez.Device1 string:Connected 2>/dev/null | grep -q 'boolean true'
 }
 
+daemon_up() {
+  dbus-send --system --print-reply --reply-timeout=1000 \
+    --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+    org.freedesktop.DBus.NameHasOwner string:"$DBUS" 2>/dev/null |
+  grep -q 'boolean true'
+}
+
+start_daemon() {
+  if [ -x /usr/local/Kobo/mtkbtd-launcher.sh ] &&
+     ! pidof mtkbtd >/dev/null 2>&1; then
+    log "starting the Bluetooth daemon"
+    (cd /tmp && setsid /usr/local/Kobo/mtkbtd-launcher.sh >/dev/null 2>&1 </dev/null &)
+  fi
+}
+
+restart_daemon() {
+  log "Bluetooth daemon is not responding; restarting it"
+  killall mtkbtd btservice >/dev/null 2>&1
+  sleep 1
+  killall -9 mtkbtd btservice >/dev/null 2>&1
+  sleep 1
+  start_daemon
+  i=0
+  while [ "$i" -lt 20 ]; do
+    daemon_up && return 0
+    sleep 1
+    start_daemon
+    i=$((i + 1))
+  done
+  return 1
+}
+
 find_remote() {
   dbus-send --system --print-reply --reply-timeout=3000 --dest="$DBUS" / \
     org.freedesktop.DBus.ObjectManager.GetManagedObjects 2>/dev/null |
@@ -149,19 +181,22 @@ fi
 # after Bluetooth use is not safe on MTK; plato.sh reboots instead.
 touch "$MARKER"
 
-dbus --dest="$DBUS" / com.kobo.bluetooth.BluedroidManager1.On
-dbus --dest="$DBUS" "$ADAPTER" org.freedesktop.DBus.Properties.Set \
-  string:org.bluez.Adapter1 string:Powered variant:boolean:true
-
-# The daemon may still be coming up right after Nickel exits, so keep asking
-# it to power the adapter instead of giving up on the first failed attempt.
+# The daemon may still be coming up right after Nickel exits (or after a
+# resume), so wait for it and keep asking it to power the adapter instead of
+# giving up on the first failed attempt.
 i=0
-while [ "$i" -lt 15 ]; do
+while [ "$i" -lt 30 ]; do
+  if ! daemon_up; then
+    [ "$i" -ge 3 ] && start_daemon
+    sleep 1
+    i=$((i + 1))
+    continue
+  fi
   powered && break
-  sleep 1
   dbus --dest="$DBUS" / com.kobo.bluetooth.BluedroidManager1.On
   dbus --dest="$DBUS" "$ADAPTER" org.freedesktop.DBus.Properties.Set \
     string:org.bluez.Adapter1 string:Powered variant:boolean:true
+  sleep 1
   i=$((i + 1))
 done
 if ! powered; then
@@ -245,6 +280,8 @@ fi
 log "supervising Plato pid $PLATO_PID"
 
 failures=0
+power_failures=0
+down_checks=0
 backoff=15
 last_force=0
 last_ok=0
@@ -258,22 +295,47 @@ while true; do
     break
   fi
 
+  if ! daemon_up; then
+    down_checks=$((down_checks + 1))
+    [ $((down_checks % 5)) -eq 1 ] && log "Bluetooth daemon is not up (check $down_checks)"
+    [ "$down_checks" -ge 5 ] && start_daemon
+    failures=$((failures + 1))
+    backoff=2
+    continue
+  fi
+  down_checks=0
+
   if ! powered; then
     log "adapter is not powered; powering on"
     dbus --dest="$DBUS" / com.kobo.bluetooth.BluedroidManager1.On
     dbus --dest="$DBUS" "$ADAPTER" org.freedesktop.DBus.Properties.Set \
       string:org.bluez.Adapter1 string:Powered variant:boolean:true
     sleep 1
+    if powered; then
+      power_failures=0
+      backoff=2
+    else
+      power_failures=$((power_failures + 1))
+      log "adapter did not power on (attempt $power_failures)"
+      backoff=2
+      if [ "$power_failures" -ge 3 ]; then
+        restart_daemon
+        power_failures=0
+      fi
+      continue
+    fi
+  else
+    power_failures=0
   fi
 
   devpath=$(find_remote)
   if [ -z "$devpath" ]; then
     failures=$((failures + 1))
     [ $((failures % 4)) -eq 1 ] && log "remote not listed (attempt $failures)"
-    if [ "$backoff" -lt 60 ]; then
-      backoff=$((backoff * 2))
-      [ "$backoff" -gt 60 ] && backoff=60
-    fi
+    # Retry quickly after a resume (the daemon has just been restarted), then
+    # settle into a slower poll to avoid waking the radio constantly.
+    backoff=2
+    [ "$failures" -ge 30 ] && backoff=15
     continue
   fi
 

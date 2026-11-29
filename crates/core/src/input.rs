@@ -7,6 +7,7 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::mpsc::{self, Sender, Receiver};
 use std::os::unix::io::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::ffi::CString;
 use std::time::{Duration, Instant};
 use std::collections::HashSet;
@@ -282,6 +283,67 @@ fn get_device_identity(path: &str) -> Option<String> {
 
 ioctl_read_buf!(eviocgbit_ev, b'E', 0x20, u8);
 
+fn same_device(file: &File, path: &str) -> bool {
+    match (file.metadata(), std::fs::metadata(path)) {
+        (Ok(open), Ok(current)) => open.dev() == current.dev() && open.ino() == current.ino(),
+        _ => false,
+    }
+}
+
+fn parse_xyz(s: &str) -> Option<(i32, i32, i32)> {
+    let mut x = None;
+    let mut y = None;
+    let mut z = None;
+    for field in s.split(|c: char| c == ',' || c.is_whitespace()) {
+        if let Some(v) = field.strip_prefix("x:") {
+            x = v.trim().parse().ok();
+        } else if let Some(v) = field.strip_prefix("y:") {
+            y = v.trim().parse().ok();
+        } else if let Some(v) = field.strip_prefix("z:") {
+            z = v.trim().parse().ok();
+        }
+    }
+    Some((x?, y?, z?))
+}
+
+// Read the current orientation from the kx122 accelerometer. The driver only
+// queues an MSC_RAW event when the device moves, so without this the screen
+// keeps whatever rotation the bootloader or Nickel left behind until the
+// reader is tilted.
+pub fn gyroscope_rotation() -> Option<i8> {
+    let entries = std::fs::read_dir("/sys/class/input").ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = match std::fs::read_to_string(path.join("name")) {
+            Ok(name) => name,
+            Err(_) => continue,
+        };
+        if !name.to_lowercase().contains("kx122") {
+            continue;
+        }
+        let xyz = match std::fs::read_to_string(path.join("xyz")) {
+            Ok(xyz) => xyz,
+            Err(_) => continue,
+        };
+        let (x, y, z) = parse_xyz(&xyz)?;
+        // A device lying flat has no reliable in-plane orientation.
+        if x.abs().max(y.abs()) < 3000 {
+            return None;
+        }
+        let index = if y.abs() >= x.abs() {
+            if y >= 0 { 3 } else { 1 } // portrait down / portrait up
+        } else if x < 0 {
+            2 // landscape right (device rotated clockwise)
+        } else {
+            0 // landscape left (device rotated counter-clockwise)
+        };
+        let rotation = CURRENT_DEVICE.transformed_gyroscope_rotation(index);
+        println!("Gyroscope xyz: {} {} {} -> rotation {}.", x, y, z, rotation);
+        return Some(rotation);
+    }
+    None
+}
+
 fn is_keyboard_device(path: &str) -> bool {
     let file = match File::open(path) {
         Ok(file) => file,
@@ -372,7 +434,8 @@ pub fn parse_raw_events(paths: &[String], tx: &Sender<TaggedInputEvent>) -> Resu
 
             let mut stale = Vec::new();
             for (i, path) in dynamic_paths.iter().enumerate() {
-                if !Path::new(path).exists() || get_device_identity(path).is_none() {
+                if !Path::new(path).exists() || get_device_identity(path).is_none() ||
+                   !same_device(&dynamic_files[i], path) {
                     stale.push(i);
                 }
             }

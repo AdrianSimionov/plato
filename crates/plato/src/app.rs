@@ -23,6 +23,7 @@ use plato_core::view::rotation_values::RotationValues;
 use plato_core::document::sys_info_as_html;
 use plato_core::input::{DeviceEvent, PowerSource, ButtonCode, ButtonStatus, VAL_RELEASE, VAL_PRESS};
 use plato_core::input::{raw_events, device_events, usb_events, display_rotate_event, button_scheme_event};
+use plato_core::input::gyroscope_rotation;
 use plato_core::gesture::{GestureEvent, gesture_events};
 use plato_core::helpers::{load_toml, save_toml};
 use plato_core::settings::{ButtonScheme, Settings, SETTINGS_PATH, RotationLock, IntermKind};
@@ -151,11 +152,6 @@ fn resume(id: TaskId, tasks: &mut Vec<Task>, view: &mut dyn View, hub: &Sender<E
             context.frontlight.set_warmth(levels.warmth);
             context.frontlight.set_intensity(levels.intensity);
         }
-        if context.settings.wifi {
-            Command::new("scripts/wifi-enable.sh")
-                    .status()
-                    .ok();
-        }
     }
     if id == TaskId::Suspend || id == TaskId::PrepareSuspend {
         tasks.retain(|task| task.id != TaskId::PrepareSuspend);
@@ -166,6 +162,15 @@ fn resume(id: TaskId, tasks: &mut Vec<Task>, view: &mut dyn View, hub: &Sender<E
         }
         hub.send(Event::ClockTick).ok();
         hub.send(Event::BatteryTick).ok();
+    }
+    // Wi-Fi bring-up can take tens of seconds on the WMT combo chip. Do it in
+    // the background so the reader is responsive as soon as the device wakes.
+    if id == TaskId::Suspend && context.settings.wifi {
+        thread::spawn(|| {
+            Command::new("scripts/wifi-enable.sh")
+                    .status()
+                    .ok();
+        });
     }
 }
 
@@ -222,6 +227,26 @@ pub fn run() -> Result<(), Error> {
     }
 
     let mut context = build_context(fb).context("can't build context")?;
+
+    // Devices with a gyroscope keep whatever rotation the bootloader or Nickel
+    // left in the framebuffer until the sensor reports a change. Read the
+    // current orientation up front so the first paint is already upright.
+    if CURRENT_DEVICE.has_gyroscope() {
+        if let Some(rotation) = gyroscope_rotation() {
+            let allowed = match context.settings.rotation_lock {
+                None => true,
+                Some(RotationLock::Current) => false,
+                Some(RotationLock::Portrait) => CURRENT_DEVICE.orientation(rotation) == Orientation::Portrait,
+                Some(RotationLock::Landscape) => CURRENT_DEVICE.orientation(rotation) == Orientation::Landscape,
+            };
+            if allowed && rotation != context.fb.rotation() {
+                if let Ok(dims) = context.fb.set_rotation(rotation) {
+                    context.display.rotation = CURRENT_DEVICE.transformed_rotation(context.fb.rotation());
+                    context.display.dims = dims;
+                }
+            }
+        }
+    }
 
     context.plugged = context.battery.status().is_ok_and(|v| v[0].is_wired());
 
