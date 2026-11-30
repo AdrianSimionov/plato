@@ -1,5 +1,5 @@
 use crate::device::CURRENT_DEVICE;
-use crate::font::{Fonts, font_from_style, STATS_STYLE, STATS_HEADER_STYLE};
+use crate::font::{Font, Fonts, font_from_style, STATS_STYLE, STATS_HEADER_STYLE};
 use crate::framebuffer::Framebuffer;
 use crate::geom::{Rectangle, CornerSpec, BorderSpec};
 use crate::color::{BLACK, WHITE, TEXT_NORMAL, SEPARATOR_STRONG};
@@ -39,11 +39,37 @@ impl StatsPanel {
     fn draw_column(&self, fb: &mut dyn Framebuffer, fonts: &mut Fonts, lines: &[StatsLine],
                    x: i32, width: i32, top: i32, row_height: i32, baseline_offset: i32, max_lines: usize) {
         let dpi = CURRENT_DEVICE.dpi;
-        let truncated = lines.len() > max_lines && max_lines > 0;
-        let visible = if truncated { max_lines - 1 } else { lines.len() };
+        let mut splits = Vec::with_capacity(lines.len());
+        let mut total_rows = 0;
 
+        for line in lines {
+            let split = match line {
+                StatsLine::Separator => None,
+                StatsLine::Header(text) => {
+                    let font = font_from_style(fonts, &STATS_HEADER_STYLE, dpi);
+                    split_to_width(font, text, width)
+                },
+                StatsLine::Item(text) => {
+                    let font = font_from_style(fonts, &STATS_STYLE, dpi);
+                    split_to_width(font, text, width)
+                },
+            };
+            total_rows += if split.is_some() { 2 } else { 1 };
+            splits.push(split);
+        }
+
+        let truncated = total_rows > max_lines && max_lines > 0;
+        let available = if truncated { max_lines - 1 } else { max_lines };
         let mut y = top;
-        for line in lines.iter().take(visible) {
+        let mut used = 0;
+
+        for (i, line) in lines.iter().enumerate() {
+            let split = splits[i];
+            let rows = if split.is_some() { 2 } else { 1 };
+            if used + rows > available {
+                break;
+            }
+
             match line {
                 StatsLine::Separator => {
                     let sep_y = y + row_height / 2;
@@ -51,23 +77,99 @@ impl StatsPanel {
                 },
                 StatsLine::Header(text) => {
                     let font = font_from_style(fonts, &STATS_HEADER_STYLE, dpi);
-                    let plan = font.plan(text, Some(width), None);
-                    font.render(fb, TEXT_NORMAL[1], &plan, pt!(x, y + baseline_offset));
+                    draw_text(font, fb, text, split, x, width, y, row_height, baseline_offset);
                 },
                 StatsLine::Item(text) => {
                     let font = font_from_style(fonts, &STATS_STYLE, dpi);
-                    let plan = font.plan(text, Some(width), None);
-                    font.render(fb, TEXT_NORMAL[1], &plan, pt!(x, y + baseline_offset));
+                    draw_text(font, fb, text, split, x, width, y, row_height, baseline_offset);
                 },
             }
-            y += row_height;
+
+            used += rows;
+            y += rows as i32 * row_height;
         }
 
-        if truncated {
+        if truncated && used < max_lines {
             let font = font_from_style(fonts, &STATS_STYLE, dpi);
             let plan = font.plan("…", Some(width), None);
             font.render(fb, TEXT_NORMAL[1], &plan, pt!(x, y + baseline_offset));
         }
+    }
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    if index >= text.len() {
+        return text.len();
+    }
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+// Return the byte offset where `text` should wrap to a right-aligned second
+// line, or None if it already fits on one line.
+fn split_to_width(font: &mut Font, text: &str, width: i32) -> Option<usize> {
+    if font.plan(text, None, None).width <= width {
+        return None;
+    }
+
+    let mut boundaries: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    boundaries.push(text.len());
+
+    let mut lo = 0;
+    let mut hi = boundaries.len() - 1;
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let boundary = floor_char_boundary(text, boundaries[mid]);
+        if font.plan(&text[..boundary], None, None).width <= width {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+
+    let mut split = boundaries[lo];
+    if split == 0 {
+        return None;
+    }
+
+    if let Some(space) = text[..split].rfind(char::is_whitespace) {
+        if space > 0 {
+            split = space;
+        }
+    }
+
+    if text[split..].trim_start().is_empty() {
+        None
+    } else {
+        Some(split)
+    }
+}
+
+fn draw_text(font: &mut Font, fb: &mut dyn Framebuffer, text: &str, split: Option<usize>,
+             x: i32, width: i32, y: i32, row_height: i32, baseline_offset: i32) {
+    match split {
+        Some(index) => {
+            let (first, rest) = text.split_at(index);
+            let first = first.trim_end();
+            let rest = rest.trim_start();
+
+            if !first.is_empty() {
+                let plan = font.plan(first, None, None);
+                font.render(fb, TEXT_NORMAL[1], &plan, pt!(x, y + baseline_offset));
+            }
+
+            if !rest.is_empty() {
+                let plan = font.plan(rest, Some(width), None);
+                font.render(fb, TEXT_NORMAL[1], &plan,
+                            pt!(x + width - plan.width, y + row_height + baseline_offset));
+            }
+        },
+        None => {
+            let plan = font.plan(text, None, None);
+            font.render(fb, TEXT_NORMAL[1], &plan, pt!(x, y + baseline_offset));
+        },
     }
 }
 
@@ -110,15 +212,17 @@ impl View for StatsPanel {
         let glyph_height = ascender - descender;
         let row_height = line_height;
         let baseline_offset = (row_height - glyph_height) / 2 + ascender;
-        let column_width = (self.rect.width() as i32 - 2 * padding - column_gap) / 2;
+        let column_space = self.rect.width() as i32 - 2 * padding - column_gap;
+        let left_width = column_space * 2 / 5;
+        let right_width = column_space - left_width;
         let top = self.rect.min.y + padding;
         let max_lines = ((self.rect.height() as i32 - 2 * padding) / row_height).max(1) as usize;
 
         let left_x = self.rect.min.x + padding;
-        let right_x = left_x + column_width + column_gap;
+        let right_x = left_x + left_width + column_gap;
 
-        self.draw_column(fb, fonts, &self.left, left_x, column_width, top, row_height, baseline_offset, max_lines);
-        self.draw_column(fb, fonts, &self.right, right_x, column_width, top, row_height, baseline_offset, max_lines);
+        self.draw_column(fb, fonts, &self.left, left_x, left_width, top, row_height, baseline_offset, max_lines);
+        self.draw_column(fb, fonts, &self.right, right_x, right_width, top, row_height, baseline_offset, max_lines);
     }
 
     fn is_background(&self) -> bool {

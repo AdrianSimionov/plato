@@ -357,18 +357,27 @@ impl ReadingTimer {
                                                     .map(|b| b.seconds)
                                                     .unwrap_or(0);
 
-        let today_key = Self::today_key();
-        let days = self.history.iter()
-                               .rev()
-                               .filter(|(date, seconds)| **seconds > 0 && date.as_str() != today_key.as_str())
-                               .take(10)
-                               .map(|(date, seconds)| {
-                                   let label = NaiveDate::parse_from_str(date, "%Y-%m-%d")
-                                                      .map(|d| d.format("%a, %b %e").to_string())
-                                                      .unwrap_or_else(|_| date.clone());
-                                   (label, *seconds)
-                               })
-                               .collect::<Vec<(String, u64)>>();
+        let first_day = self.history.keys()
+                                     .filter_map(|date| NaiveDate::parse_from_str(date, "%Y-%m-%d").ok())
+                                     .min();
+        let mut days = Vec::new();
+        if let Some(first_day) = first_day {
+            let mut date = today_date.pred_opt();
+            while days.len() < 14 {
+                let day = match date {
+                    Some(day) => day,
+                    None => break,
+                };
+                if day < first_day {
+                    break;
+                }
+                let key = day.format("%Y-%m-%d").to_string();
+                let seconds = self.history.get(&key).copied().unwrap_or(0);
+                let label = day.format("%a, %b %e").to_string();
+                days.push((label, seconds));
+                date = day.pred_opt();
+            }
+        }
 
         ReadingStats {
             today,
@@ -2666,19 +2675,13 @@ impl Reader {
                 }
             }
 
-            let total: u64 = stats.books.iter().map(|b| b.seconds).sum();
             let mut author_totals: BTreeMap<String, u64> = BTreeMap::new();
             for entry in &stats.books {
                 let (_, author) = resolve(entry);
                 let author = if author.is_empty() { "Unknown author".to_string() } else { author };
                 *author_totals.entry(author).or_insert(0) += entry.seconds;
             }
-            let mut authors = author_totals.into_iter()
-                                           .map(|(author, seconds)| {
-                                               let share = if total > 0 { seconds as f32 / total as f32 } else { 0.0 };
-                                               (author, seconds, share)
-                                           })
-                                           .collect::<Vec<(String, u64, f32)>>();
+            let mut authors = author_totals.into_iter().collect::<Vec<(String, u64)>>();
             authors.sort_by(|a, b| b.1.cmp(&a.1));
 
             right.push(StatsLine::Separator);
@@ -2686,8 +2689,8 @@ impl Reader {
             if authors.is_empty() {
                 right.push(StatsLine::Item("No reading recorded yet".to_string()));
             } else {
-                for (author, seconds, share) in authors.iter().take(6) {
-                    right.push(StatsLine::Item(format!("{} — {} · {:.0}%", author, format_duration(*seconds), share * 100.0)));
+                for (author, seconds) in authors.iter().take(6) {
+                    right.push(StatsLine::Item(format!("{} — {}", author, format_duration(*seconds))));
                 }
             }
 

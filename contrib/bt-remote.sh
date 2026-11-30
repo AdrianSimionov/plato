@@ -15,6 +15,12 @@ STATUS=/tmp/plato-bt-status
 BTDEV=/dev/stpbt
 DBUS=com.kobo.mtk.bluedroid
 ADAPTER=/org/bluez/hci0
+SETTINGS=/mnt/onboard/.adds/plato/Settings.toml
+
+WIFI_WANTED=0
+[ -e "$SETTINGS" ] &&
+  grep -qE '^[[:space:]]*wifi[[:space:]]*=[[:space:]]*true' "$SETTINGS" &&
+  WIFI_WANTED=1
 
 log() {
   echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"
@@ -143,30 +149,35 @@ fi
 log "starting (pid $$)"
 
 # The WMT radio stack is normally loaded by Nickel. If nothing has used the
-# radio since boot, load it exactly as Nickel does before contacting the
-# Bluetooth daemon; a cold D-Bus On() can panic the kernel.
-if [ ! -e "$BTDEV" ]; then
+# radio since boot, load it exactly as Nickel does. Wi-Fi and Bluetooth share
+# this combo chip, so Bluetooth must be able to power it on resume even when
+# Wi-Fi is disabled; otherwise the adapter cannot be brought back up.
+power_wmt() {
   MODDIR=$(ls -d /drivers/*/mt66xx 2>/dev/null | head -n 1)
   if [ -z "$MODDIR" ]; then
     log "no WMT module directory; Bluetooth unavailable"
-    exit 1
+    return 1
   fi
-  log "loading WMT stack from $MODDIR"
-  grep -q '^wmt_drv ' /proc/modules || insmod "$MODDIR/wmt_drv.ko" || {
-    log "could not load wmt_drv"
-    exit 1
-  }
-  /usr/bin/wmt_loader >/dev/null 2>&1
-  for m in wmt_chrdev_wifi wmt_cdev_bt wlan_drv_gen4m; do
-    grep -q "^$m " /proc/modules || insmod "$MODDIR/$m.ko"
-  done
-  pidof wmt_launcher >/dev/null 2>&1 ||
-    (cd /tmp && setsid /usr/bin/wmt_launcher -p /lib/firmware >/dev/null 2>&1 </dev/null &)
-  sleep 3
+
   if [ ! -e "$BTDEV" ]; then
-    log "WMT stack did not come up"
-    exit 1
+    log "loading WMT stack from $MODDIR"
+    grep -q '^wmt_drv ' /proc/modules || insmod "$MODDIR/wmt_drv.ko" || {
+      log "could not load wmt_drv"
+      return 1
+    }
+    /usr/bin/wmt_loader >/dev/null 2>&1
+    for m in wmt_chrdev_wifi wmt_cdev_bt wlan_drv_gen4m; do
+      grep -q "^$m " /proc/modules || insmod "$MODDIR/$m.ko"
+    done
+    pidof wmt_launcher >/dev/null 2>&1 ||
+      (cd /tmp && setsid /usr/bin/wmt_launcher -p /lib/firmware >/dev/null 2>&1 </dev/null &)
+    sleep 3
+    if [ ! -e "$BTDEV" ]; then
+      log "WMT stack did not come up"
+      return 1
+    fi
   fi
+
   log "powering on the WMT chip"
   echo "0xDB9DB9" > /proc/driver/wmt_dbg
   echo "7 9 0" > /proc/driver/wmt_dbg
@@ -175,6 +186,11 @@ if [ ! -e "$BTDEV" ]; then
   echo "7 9 1" > /proc/driver/wmt_dbg
   echo 1 > /dev/wmtWifi
   WIFI_POWERED=1
+  return 0
+}
+
+if [ ! -e "$BTDEV" ] || ! powered; then
+  power_wmt || log "WMT power-up failed; supervisor will retry"
 fi
 
 # From here on the daemon may be contacted. Remember that a Nickel restart
@@ -257,10 +273,22 @@ fi
 # If this script powered the Wi-Fi function just to bring the combo chip up,
 # release it again. Bluetooth keeps its own reference. Never touch it if
 # something else is using Wi-Fi.
-if [ "$WIFI_POWERED" = 1 ] && ! pidof wpa_supplicant >/dev/null 2>&1; then
-  sleep 1
-  echo 0 > /dev/wmtWifi
-  log "released Wi-Fi function"
+if [ "$WIFI_POWERED" = 1 ]; then
+  if [ "$WIFI_WANTED" = 1 ]; then
+    log "leaving Wi-Fi function powered (Wi-Fi enabled)"
+  else
+    i=0
+    while [ "$i" -lt 10 ] && ! pidof wpa_supplicant >/dev/null 2>&1; do
+      sleep 1
+      i=$((i + 1))
+    done
+    if pidof wpa_supplicant >/dev/null 2>&1; then
+      log "leaving Wi-Fi function powered (wpa_supplicant running)"
+    else
+      echo 0 > /dev/wmtWifi
+      log "released Wi-Fi function"
+    fi
+  fi
 fi
 
 # Wait for Plato (bt-remote.sh is started just before ./plato), then supervise
@@ -298,7 +326,7 @@ while true; do
   if ! daemon_up; then
     down_checks=$((down_checks + 1))
     [ $((down_checks % 5)) -eq 1 ] && log "Bluetooth daemon is not up (check $down_checks)"
-    [ "$down_checks" -ge 5 ] && start_daemon
+    start_daemon
     failures=$((failures + 1))
     backoff=2
     continue
